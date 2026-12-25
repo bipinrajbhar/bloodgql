@@ -2,6 +2,8 @@
 
 A typed GraphQL client generator for [Blood](https://blood-lang.org).
 
+**[Website](https://bipinrajbhar.github.io/bloodgql/)** · [Guide](https://bipinrajbhar.github.io/bloodgql/guide.html) · [Reference](https://bipinrajbhar.github.io/bloodgql/reference.html)
+
 You write queries in `.graphql` files. `bloodgql` checks them against the API's schema, then writes Blood
 types and one function for each query. If a field or an argument is wrong, you find out when you generate
 the code and not when your app runs.
