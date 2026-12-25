@@ -1,0 +1,42 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23, as in workspace.blood
+      - name: The tag matches the version of both packages
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          for p in bloodgql client; do
+            grep -qF "version: \"${GITHUB_REF_NAME#v}\"" "$p/package.blood" || { echo "$p/package.blood has another version"; exit 1; }
+          done
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - name: Generated code is up to date
+        run: |
+          blood build cli -o build/bloodgql
+          (cd sample && ../build/bloodgql check)
+          (cd demo && ../build/bloodgql check)

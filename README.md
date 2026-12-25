@@ -1,170 +1,159 @@
 # bloodgql
 
-A typed GraphQL client generator for [Blood](https://github.com/anomalyco/blood).
+A typed GraphQL client generator for [Blood](https://blood-lang.org).
 
-You write queries in `.graphql` files. `bloodgql` checks them against the API's schema and writes Blood
-types and one function for each operation. A wrong field or argument is an error when you generate the
-code, not when your app runs.
+You write queries in `.graphql` files. `bloodgql` checks them against the API's schema, then writes Blood
+types and one function for each query. If a field or an argument is wrong, you find out when you generate
+the code and not when your app runs.
 
 > [!WARNING]
 > **Don't use this in production.** Blood is pre-alpha and changes often. Its TLS and cryptography are
 > unaudited, so a token or data that you send could be exposed. Use a token with as little access as
 > possible.
 
-It works with Blood 0.0.23.
+It works with Blood 0.0.23. The [changelog](CHANGELOG.md) lists what each version brings.
 
-## Example
+## What it looks like
 
-`queries/open_prs.graphql`:
+A query, in `queries/country.graphql`:
 
 ```graphql
-query OpenPrs($owner: String!, $repo: String!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequests(states: OPEN, first: 3) {
-      nodes { number title }
-    }
+query Country($code: ID!) {
+  country(code: $code) {
+    name
+    capital
+    languages { name }
   }
 }
 ```
 
-If you write `titel` instead of `title`:
+A part of what `bloodgql generate` makes of it. The types have the fields that you asked for and no others,
+and what can be null is an `Option`:
 
+```text
+pub struct Country {
+    pub name: str,
+    pub capital: Option<str>,
+    pub languages: Vec<CountryLanguages>,
+}
 ```
-error: PullRequest has no field `titel`
-  queries/open_prs.graphql:4:22
-  did you mean `title`?
+
+If you write `captial` instead:
+
+```text
+error: Country has no field `captial`
+  queries/country.graphql:4:5
+  did you mean `capital`?
 
 No files were changed.
 ```
 
-## Build it
+## Quick start
 
-In this folder:
+This makes a small app that asks a public API about a country. It needs no token.
+
+**1. Build the tool.** You need [Blood](https://blood-lang.org) 0.0.23 and Git.
 
 ```sh
+git clone --branch v0.1.0 https://github.com/bipinrajbhar/bloodgql.git
+cd bloodgql
 blood build cli -o build/bloodgql
 ```
 
-If the linker on a Mac fails with a `tapi error` about `MacOSX27.0.sdk`, point it at an older SDK first:
-`export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk`.
+Put `build/bloodgql` in a folder on your `PATH`, or use its full path below.
 
-## Use it
+**2. Make a new folder** with these four files.
 
-1. Put these files in your package's folder:
+`package.blood`:
 
-   ```
-   package.blood
-   schema.graphql      the API's schema
-   queries/*.graphql   your queries
-   bloodgql.json       optional, see below
-   ```
-
-2. Copy the `client` folder from here into your workspace. It's the small library that the generated code
-   uses. `workspace.blood` next to it:
-
-   ```blood
-   Workspace {
-       members: ["app", "client"]
-       toolchain: "0.0.23"
-       grants: [
-           Grant { via: ["http", "schedule"], caps: [.Clock] }
-           Grant { via: ["http", "tls"], caps: [.Fs] }
-           Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-       ]
-   }
-   ```
-
-   `app/package.blood`:
-
-   ```blood
-   Package {
-       name: "app"
-       entry: "app.main"
-       deps: [
-           Dep { name: "bloodgql.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-           Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-       ]
-   }
-   ```
-
-   Then run `blood pkg lock`.
-
-3. In your package's folder, run one of these:
-
-   - `bloodgql generate` writes the code to `gen/`. If anything is wrong, it changes no files.
-   - `bloodgql check` writes nothing. It fails if a query is wrong or a file is out of date, so it's the
-     one for CI.
-
-4. Call the function. For a package named `app`, the query `OpenPrs` is in `app.gen.open_prs`:
-
-   ```blood
-   namespace app
-
-   pub fn main() fails { std.sys.IoError, bloodgql.client.HeaderError } {
-       provide { http.Client.Host } {
-           let to = bloodgql.client.Endpoint.new("https://api.github.com/graphql").with_token_from("GITHUB_TOKEN")?
-           match move app.gen.open_prs.send(to, app.gen.open_prs.Variables { owner: "anomalyco", repo: "blood" }) {
-               .Ok(data) => std.sys.Stdio.write_out("${std.json.encode(data)}\n")?
-               .Err(e) => std.sys.Stdio.eprintln(e.describe())
-           }
-       }
-   }
-   ```
-
-Commit `gen/`. The same input always gives the same files, and `bloodgql` never changes or removes a file
-in it that it didn't write.
-
-## Errors
-
-`send` returns `Result<Data, bloodgql.client.Error<Data>>`:
-
-| Error | When |
-|---|---|
-| `Network` | No whole answer came: no connection, a timeout, or an answer that broke off. |
-| `Status` | The status isn't 2xx. `body` has what the server said. |
-| `InvalidJson` | The answer isn't JSON, isn't a GraphQL answer, or doesn't fit the schema. |
-| `Graphql` | The server reported `errors`. `data` has what it sent with them. |
-
-Redirects aren't followed and nothing is sent again after a failure.
-
-## Types
-
-| GraphQL | Blood |
-|---|---|
-| `Int`, `Float`, `Boolean` | `i32`, `f64`, `bool` |
-| `String`, `ID` | `str` |
-| A type that can be null | `Option<..>` |
-| A list | `Vec<..>` |
-| An enum | An enum, with `Unknown(str)` for values that the server adds later |
-| A custom scalar | `std.json.Value`, or the type you give it |
-
-Give custom scalars a type in `bloodgql.json`. You can also change the namespace of the generated code:
-
-```json
-{"namespace": "app.gen", "scalars": {"DateTime": "str"}}
+```blood
+Package {
+    name: "app"
+    toolchain: "0.0.23"
+    entry: "app.main"
+    deps: [
+        Dep {
+            name: "bloodgql.client"
+            source: .Git {
+                url: "https://github.com/bipinrajbhar/bloodgql.git"
+                tag: "v0.1.0"
+                path: "client"
+            }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
 ```
 
-## Tokens
+`schema.graphql`, with the part of the API's schema that we use:
 
-Keep tokens in environment variables and read them with `with_token_from`. `bloodgql` never writes a token
-to a file, prints it, or puts it in an error message. Values from your users go into `Variables`, never into
-the text of a query.
+```graphql
+type Query { country(code: ID!): Country }
+type Country { name: String!, capital: String, languages: [Language!]! }
+type Language { name: String! }
+```
 
-## What it can't do
+`queries/country.graphql`, with the query from above.
 
-These give a clear "not supported yet" error: inline fragments, unions, interfaces, subscriptions, `@skip`
-and `@include`.
+`main.blood`:
 
-Also:
+```blood
+namespace app
 
-- Every operation needs a name, and a fragment has to be in the same file as the query that uses it.
-- You can leave out an optional value, but you can't send `null` for it.
-- For a `@oneOf` input, nothing stops you from setting two fields. The server refuses it.
-- There's no caching, file upload or schema download.
+pub fn main() fails { std.sys.IoError } {
+    provide { http.Client.Host } {
+        let api = bloodgql.client.Endpoint.new("https://countries.trevorblades.com/")
+        match move app.gen.country.send(api, app.gen.country.Variables { code: "IN" }) {
+            .Ok(data) => {
+                let .Some(country) = data.country else {
+                    std.sys.Stdio.eprintln("no such country")
+                    return
+                }
+                std.sys.Stdio.write_out("${country.name}: ${country.capital ?? "no capital"}\n")?
+            }
+            .Err(e) => std.sys.Stdio.eprintln(e.describe())
+        }
+    }
+}
+```
+
+**3. Generate the code and run the app.**
+
+```sh
+bloodgql generate
+blood pkg lock
+blood run
+```
+
+It prints `India: New Delhi`.
+
+### Add it to an app you already have
+
+Copy the `Dep` for `bloodgql.client` into your `package.blood`, and the `http` lines and `grants` too if
+you don't have them. They're needed because the client uses Blood's `http` package, which reads
+certificates and opens connections.
+
+To use the generator itself as a library:
+
+```sh
+blood pkg add github:bipinrajbhar/bloodgql@v0.1.0 --path bloodgql
+```
+
+## Learn more
+
+- [Guide](docs/guide.md): schemas, variables, errors, tokens, tests and CI.
+- [Reference](docs/reference.md): commands, settings, types, names, and what isn't supported yet.
+- [Demo](demo): a program that lists a GitHub repository's open pull requests.
 
 ## Demo
 
-`demo/` lists the open pull requests of a repository on GitHub:
+In the `bloodgql` folder:
 
 ```sh
 blood build demo -o build/open-prs
@@ -174,22 +163,20 @@ GITHUB_TOKEN="$(gh auth token)" ./build/open-prs anomalyco/blood
 This takes the token from the [GitHub CLI](https://cli.github.com). For public repositories, a token
 without any permissions is enough and safer.
 
-## Work on it
+## Work on bloodgql
 
-```sh
-blood check
-blood test
-```
-
-The tests need no network and no token.
+`blood check` and `blood test` cover everything. The tests need no network and no token.
 
 | Folder | What's in it |
 |---|---|
 | `bloodgql` | Reads the schema, checks the queries, writes the code |
 | `cli` | The `generate` and `check` commands |
-| `client` | What the generated code needs when it runs |
+| `client` | The library that the generated code uses |
 | `sample` | Saved output that the tests compare, compile and run against a local server |
 | `demo` | The pull request list |
+
+After a change to what's generated, run `../build/bloodgql generate` in `sample` and in `demo`, and look at
+the difference.
 
 ## Licence
 
