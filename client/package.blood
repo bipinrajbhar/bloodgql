@@ -1,4 +1,5 @@
-/// What the generated code needs when it runs.
+/// Sends the operations that bloodgql generates, and keeps network, status, JSON and GraphQL errors apart. Not for
+/// production yet: Blood's cryptography and TLS are unaudited.
 Package {
     name: "bloodgql.client"
     version: "0.1.0"

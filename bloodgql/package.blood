@@ -1,3 +1,5 @@
+/// Generates a typed GraphQL client from your queries: it checks them against the API's schema and writes Blood
+/// types and one function for each operation. Not for production yet: Blood's cryptography and TLS are unaudited.
 Package {
     name: "bloodgql"
     version: "0.1.0"
