@@ -1,0 +1,45 @@
+{
+ "fields": [
+  "name",
+  "capital",
+  "code",
+  "languages"
+ ],
+ "structs": {
+  "1": "pub struct Country {\n    pub name: str,\n}",
+  "2": "pub struct Country {\n    pub capital: Option<str>,\n}",
+  "3": "pub struct Country {\n    pub name: str,\n    pub capital: Option<str>,\n}",
+  "4": "pub struct Country {\n    pub code: str,\n}",
+  "5": "pub struct Country {\n    pub name: str,\n    pub code: str,\n}",
+  "6": "pub struct Country {\n    pub capital: Option<str>,\n    pub code: str,\n}",
+  "7": "pub struct Country {\n    pub name: str,\n    pub capital: Option<str>,\n    pub code: str,\n}",
+  "8": "pub struct Country {\n    pub languages: Vec<CountryLanguages>,\n}\n\npub struct CountryLanguages {\n    pub name: str,\n}",
+  "9": "pub struct Country {\n    pub name: str,\n    pub languages: Vec<CountryLanguages>,\n}\n\npub struct CountryLanguages {\n    pub name: str,\n}",
+  "10": "pub struct Country {\n    pub capital: Option<str>,\n    pub languages: Vec<CountryLanguages>,\n}\n\npub struct CountryLanguages {\n    pub name: str,\n}",
+  "11": "pub struct Country {\n    pub name: str,\n    pub capital: Option<str>,\n    pub languages: Vec<CountryLanguages>,\n}\n\npub struct CountryLanguages {\n    pub name: str,\n}",
+  "12": "pub struct Country {\n    pub code: str,\n    pub languages: Vec<CountryLanguages>,\n}\n\npub struct CountryLanguages {\n    pub name: str,\n}",
+  "13": "pub struct Country {\n    pub name: str,\n    pub code: str,\n    pub languages: Vec<CountryLanguages>,\n}\n\npub struct CountryLanguages {\n    pub name: str,\n}",
+  "14": "pub struct Country {\n    pub capital: Option<str>,\n    pub code: str,\n    pub languages: Vec<CountryLanguages>,\n}\n\npub struct CountryLanguages {\n    pub name: str,\n}",
+  "15": "pub struct Country {\n    pub name: str,\n    pub capital: Option<str>,\n    pub code: str,\n    pub languages: Vec<CountryLanguages>,\n}\n\npub struct CountryLanguages {\n    pub name: str,\n}"
+ },
+ "mistakes": [
+  {
+   "tab": "field",
+   "query": "query Country($code: ID!) {\n  country(code: $code) {\n    name\n    captial\n  }\n}\n",
+   "wrong": "captial",
+   "output": "error: Country has no field `captial`\n  queries/country.graphql:4:5\n  did you mean `capital`?\n\nNo files were changed."
+  },
+  {
+   "tab": "argument",
+   "query": "query Country($code: ID!) {\n  country(cod: $code) {\n    name\n    capital\n  }\n}\n",
+   "wrong": "cod",
+   "output": "error: `Query.country` needs the argument `code`\n  queries/country.graphql:2:3\n\nerror: `Query.country` has no argument `cod`\n  queries/country.graphql:2:11\n  did you mean `code`?\n\nNo files were changed."
+  },
+  {
+   "tab": "type",
+   "query": "query Country($code: Int!) {\n  country(code: $code) {\n    name\n    capital\n  }\n}\n",
+   "wrong": "Int!",
+   "output": "error: `Query.country.code` takes `ID!`, but `$code` is `Int!`\n  queries/country.graphql:2:17\n\nNo files were changed."
+  }
+ ]
+}

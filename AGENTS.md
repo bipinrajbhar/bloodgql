@@ -1,6 +1,6 @@
 This is a Blood workspace (`workspace.blood`, with a `package.blood` in each folder).
 Run `blood guide` for syntax, `blood guide std` for the standard library, and `blood guide list` for all topics.
-Run `blood check`, `blood lint` and `blood test` after edits. The tests need no network and no token.
+Run `blood pkg fetch` once after cloning. Run `blood check`, `blood lint` and `blood test` after edits. The tests need no network and no token.
 
 - `bloodgql` checks the queries and writes the code. `client` is the library that the generated code uses.
 - Never edit files in a `gen/` folder. After a change to what's generated, build the tool with

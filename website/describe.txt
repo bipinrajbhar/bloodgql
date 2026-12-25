@@ -1,0 +1,4 @@
+network | the request failed: POST https://api.example.invalid/: dns api.example.invalid: no address found
+status | the server answered with status 401: {"message":"Bad credentials"}
+json | the answer can't be read: expected a JSON value, found Token.Other at 1:1 (byte 0)
+graphql | capital is unavailable

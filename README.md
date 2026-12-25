@@ -57,6 +57,7 @@ This makes a small app that asks a public API about a country. It needs no token
 ```sh
 git clone --branch v0.1.0 https://github.com/bipinrajbhar/bloodgql.git
 cd bloodgql
+blood pkg fetch
 blood build cli -o build/bloodgql
 ```
 
@@ -174,6 +175,7 @@ without any permissions is enough and safer.
 | `client` | The library that the generated code uses |
 | `sample` | Saved output that the tests compare, compile and run against a local server |
 | `demo` | The pull request list |
+| `website` | The website. `node website/build.mjs` makes it from this page and `docs` |
 
 After a change to what's generated, run `../build/bloodgql generate` in `sample` and in `demo`, and look at
 the difference.
