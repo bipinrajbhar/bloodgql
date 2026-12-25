@@ -3,5 +3,7 @@
 Package {
     name: "bloodgql.client"
     version: "0.1.0"
+    // .Env is for the token. The rest is for `http`.
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
 }

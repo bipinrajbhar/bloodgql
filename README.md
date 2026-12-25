@@ -81,7 +81,7 @@ If the linker on a Mac fails with a `tapi error` about `MacOSX27.0.sdk`, point i
        name: "app"
        entry: "app.main"
        deps: [
-           Dep { name: "bloodgql.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+           Dep { name: "bloodgql.client", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
            Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
        ]
    }
