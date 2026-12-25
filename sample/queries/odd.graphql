@@ -1,0 +1,9 @@
+query Match {
+  odd {
+    type match self str std _id HTMLUrl x509Cert _9 fooBar foo_bar
+    option { match }
+    vec { str }
+    string { str }
+    data { std }
+  }
+}

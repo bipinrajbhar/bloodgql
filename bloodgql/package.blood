@@ -1,0 +1,7 @@
+Package {
+    name: "bloodgql"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "graphql", source: .Git { url: "https://github.com/cjanietz/graphql.blood.git", rev: "95299a033f2f51950d8b1d82413a66bfbc24420e" }, caps: [] }
+    ]
+}

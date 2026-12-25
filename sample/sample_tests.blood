@@ -1,0 +1,52 @@
+/// The saved output in gen/ compiles, and reads and writes real JSON.
+namespace sample
+
+test "variables: what is left out is not sent, and what is empty is" {
+    let v = sample.gen.search.Variables {
+        r#where: .Some(sample.gen.Filter {
+            state: .Some(.InReview), states: .Some([]), owner: .Some(""),
+            not: .Some(sample.gen.FilterBox.new(sample.gen.Filter { limit: .Some(0) })),
+            and: .Some([sample.gen.Filter { owner: .Some("a\"b") }]),
+        }),
+    }
+    assert std.json.encode(v) == r#"{"where":{"owner":"","state":"IN_REVIEW","states":[],"not":{"limit":0},"and":[{"owner":"a\"b"}]}}"#
+    assert std.json.encode(sample.gen.match_operation.Variables {}) == "{}"
+    assert std.json.encode(sample.gen.star.Variables { input: sample.gen.StarInput { repository_id: "R_1" } }) == r#"{"input":{"repositoryId":"R_1"}}"#
+}
+
+test "data: nested lists with nulls" {
+    let d = std.json.decode<sample.gen.open_prs.Data>(r#"{"repository":{"pullRequests":{"nodes":[{"number":7,"title":"Fix"},null]}}}"#)?
+    let .Some(repository) = d.repository else { assert false; return }
+    let .Some(nodes) = repository.pull_requests.nodes else { assert false; return }
+    assert nodes.len() == 2
+    let .Some(first) = nodes[0] else { assert false; return }
+    assert first.number == 7
+    assert first.title == "Fix"
+    assert nodes[1].is_none()
+    assert std.json.decode<sample.gen.open_prs.Data>(r#"{"repository":null}"#)?.repository.is_none()
+}
+
+test "data: everything in Details" {
+    let text = r#"{"repo":{"id":"1","name":"n","size":5000000000,"score":null,"createdAt":"2026","settings":{"a":[1]},"topics":["x",null],"grid":[[1],[]],"pullRequests":{"pageInfo":{"hasNextPage":true,"count":2},"nodes":[{"state":"MERGED","mergedAt":"t","body":null,"base":{"__typename":"Repository","id":"2"}},{"state":"BRAND_NEW","mergedAt":null,"body":"b","base":null}]}}}"#
+    let d = std.json.decode<sample.gen.details.Data>(text)?
+    let .Some(repo) = d.repo else { assert false; return }
+    assert repo.size == 5000000000
+    let .Some(nodes) = repo.pull_requests.nodes else { assert false; return }
+    let .Some(second) = nodes[1] else { assert false; return }
+    assert second.state == .Unknown("BRAND_NEW")
+    // Nothing is lost on the way.
+    assert std.json.encode(d) == text
+}
+
+test "data: null or nothing where the schema promises a value is refused" {
+    assert (try std.json.decode<sample.gen.open_prs.Data>(r#"{"repository":{"pullRequests":null}}"#)).is_err()
+    assert (try std.json.decode<sample.gen.open_prs.Data>(r#"{"repository":{}}"#)).is_err()
+    assert (try std.json.decode<sample.gen.star.Data>(r#"{"star":{"id":"1"}}"#)).is_err()
+}
+
+test "data: awkward names" {
+    let d = std.json.decode<sample.gen.match_operation.Data>(r#"{"odd":{"type":"t","match":1,"self":true,"_id":"i","fooBar":2,"foo_bar":3,"option":{"match":4}}}"#)?
+    assert d.odd.r#match == .Some(1)
+    assert d.odd.foo_bar == .Some(2)
+    assert d.odd.foo_bar2 == .Some(3)
+}

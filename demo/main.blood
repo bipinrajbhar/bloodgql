@@ -1,0 +1,67 @@
+/// Lists the open pull requests of a repository on GitHub, the newest first.
+namespace open_prs
+
+const GITHUB: str = "https://api.github.com/graphql"
+
+/// How many to list. GitHub gives at most 100 at a time.
+const MOST: i32 = 50
+
+/// Gives the exit status: 0 if the list is there, 1 if it isn't, 2 for a wrong command.
+pub fn run(args: [str]) -> u8 needs { http.Client, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let parts: Vec<str> = if args.len() == 1 { [p.clone() for p in args[0].split("/")] } else { [] }
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        std.sys.Stdio.eprintln("usage: open-prs <owner>/<repo>")
+        return 2
+    }
+    let to = match move try bloodgql.client.Endpoint.new(GITHUB).with_token_from("GITHUB_TOKEN") {
+        .Ok(e) => move e,
+        .Err(.NoToken { .. }) => {
+            std.sys.Stdio.eprintln("error: set the environment variable GITHUB_TOKEN to a GitHub token")
+            return 1
+        }
+        .Err(_) => {
+            std.sys.Stdio.eprintln("error: GITHUB_TOKEN has characters that no token has")
+            return 1
+        }
+    }
+    let variables = open_prs.gen.open_prs.Variables { owner: parts[0].clone(), repo: parts[1].clone(), first: MOST }
+    match move open_prs.gen.open_prs.send(to, move variables) {
+        .Ok(data) => {
+            let .Some(repository) = data.repository else {
+                std.sys.Stdio.eprintln("error: GitHub has no such repository")
+                return 1
+            }
+            std.sys.Stdio.write_out(list(repository))?
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.describe()}")
+            // GitHub can leave out a part, and say so. What it did send is still worth showing.
+            if e is .Graphql { data: .Some(data), .. } {
+                if data.repository is .Some(repository) { std.sys.Stdio.write_out(list(repository))? }
+            }
+            1
+        }
+    }
+}
+
+priv fn list(repository: open_prs.gen.open_prs.Repository) -> str {
+    let name = bloodgql.client.one_line(repository.name_with_owner)
+    let prs = repository.pull_requests
+    let out: str = "$name: ${prs.total_count} open\n"
+    let shown: i32 = 0
+    if prs.nodes is .Some(nodes) {
+        for node in nodes {
+            let .Some(pr) = node else { continue }
+            let draft: str = if pr.is_draft { " (draft)" } else { "" }
+            out.push("\n#${pr.number} ${bloodgql.client.one_line(pr.title)}$draft\n  ${bloodgql.client.one_line(pr.created_at)}  ${bloodgql.client.one_line(pr.url)}\n")
+            shown += 1
+        }
+    }
+    if prs.total_count > shown { out.push("\nand ${prs.total_count - shown} more\n") }
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { http.Client.Host } { run(std.os.args())? }
+}

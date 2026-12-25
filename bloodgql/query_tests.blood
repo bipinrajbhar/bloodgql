@@ -1,0 +1,253 @@
+namespace bloodgql
+
+const API: str = r#"
+type Query {
+  repository(owner: String!, name: String!): Repository
+  viewer: User!
+  node(id: ID!): Node
+  search(by: Filter, pick: Pick, meta: JSON, near: [Float!]): [Repository!]!
+  flag(on: Boolean): Int
+}
+type Mutation { star(input: StarInput!): Repository }
+type Subscription { ticks: Int }
+type Repository { name: String!, owner: User!, pullRequests(states: [State!], first: Int! = 10, after: String): Connection! }
+type Connection { nodes: [PullRequest], totalCount: Int! }
+type PullRequest { number: Int!, title: String!, state: State!, author: Actor, subject: Subject }
+type User { login: String!, name: String }
+interface Actor { login: String! }
+interface Node { id: ID! }
+union Subject = User | Repository
+enum State { OPEN CLOSED MERGED }
+input Filter { owner: String!, limit: Int! = 5, state: State, nested: [Filter!] }
+input Pick @oneOf { id: ID, name: String }
+input StarInput { id: ID!, note: String }
+scalar JSON
+"#
+
+priv fn api() -> Schema fails { std.NotFound } {
+    match move read_schema("schema.graphql", API) {
+        .Ok(s) => move s
+        .Err(_) => fail std.NotFound {}
+    }
+}
+
+priv fn answer(text: str) -> str fails { std.NotFound } {
+    match read_queries(api()?, "q.graphql", text) {
+        .Ok(_) => "accepted"
+        .Err(list) => std.text.join([p.render() for p in list], "")
+    }
+}
+
+/// The text must have this one mistake and no other.
+priv fn check_error(text: str, line: u64, column: u64, message: str, suggestion: str = "") fails { std.NotFound } {
+    let want = "error: $message\n  q.graphql:$line:$column\n"
+    if !suggestion.is_empty() { want.push("  did you mean `$suggestion`?\n") }
+    assert answer(text)? == want
+}
+
+priv fn check_accepted(text: str) fails { std.NotFound } { assert answer(text)? == "accepted" }
+
+/// A selection as text: key, type and what is inside.
+priv fn outline(items: [Selected]) -> str {
+    let parts: Vec<str> = []
+    for i in items {
+        let inside: str = if i.items.is_empty() { "" } else { " { ${outline(i.items)} }" }
+        parts.push("${i.key}: ${i.kind.text()}$inside")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn read(text: str) -> Vec<Operation> fails { std.NotFound } {
+    match move read_queries(api()?, "q.graphql", text) {
+        .Ok(ops) => move ops
+        .Err(_) => fail std.NotFound {}
+    }
+}
+
+test "the example query gives only the fields it asks for" {
+    let ops = read(r#"query OpenPrs($owner: String!, $repo: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: OPEN, first: 3) {
+      nodes { number title }
+    }
+  }
+}"#)?
+    assert ops.len() == 1 && ops[0].name == "OpenPrs" && !ops[0].is_mutation && ops[0].root == "Query"
+    assert ops[0].variables.len() == 2 && ops[0].variables[1].name == "repo" && ops[0].variables[1].kind.text() == "String!"
+    assert outline(ops[0].items) == "repository: Repository { pullRequests: Connection! { nodes: [PullRequest] { number: Int!, title: String! } } }"
+}
+
+test "the example typo gives the example error" {
+    check_error(r#"query OpenPrs($owner: String!, $repo: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: OPEN, first: 3) {
+      nodes { number titel }
+    }
+  }
+}"#, 4, 22, "PullRequest has no field `titel`", "title")?
+}
+
+test "aliases, mutations, typename and several operations" {
+    let ops = read(r#"mutation Star($in: StarInput!) { done: star(input: $in) { __typename name } }
+query Me { a: viewer { login } b: viewer { name } }"#)?
+    assert ops[0].is_mutation && ops[0].root == "Mutation"
+    assert outline(ops[0].items) == "done: Repository { __typename: String!, name: String! }"
+    assert outline(ops[1].items) == "a: User! { login: String! }, b: User! { name: String }"
+}
+
+test "fragments merge into the selection, also nested and repeated" {
+    let ops = read(r#"query Me { viewer { login ...A } viewer { ...B } }
+fragment A on User { ...B }
+fragment B on User { name login }"#)?
+    assert outline(ops[0].items) == "viewer: User! { login: String!, name: String }"
+}
+
+test "valid values of every kind are accepted" {
+    for args in [
+        "(by: {owner: \"a\"})", "(by: {owner: \"a\", limit: 2, state: OPEN, nested: [{owner: \"b\"}]})", "(by: null)",
+        "(by: {owner: \"a\", nested: {owner: \"b\"}})", "(pick: {id: 5})", "(pick: {name: \"x\"})",
+        "(meta: {any: [1, \"two\", THREE, null]})", "(near: [1, 2.5])", "(near: 1)",
+    ] {
+        check_accepted("query Q { search$args { name } }")?
+    }
+}
+
+test "valid variables are accepted" {
+    // A default in the query or in the schema makes up for a nullable variable.
+    check_accepted(r#"query Q($o: String = "x", $n: Int, $s: [State!]) { repository(owner: $o, name: "y") { pullRequests(first: $n, states: $s) { totalCount } } }"#)?
+    check_accepted(r#"query Q($f: Filter, $s: State!, $x: Int!) { a: search(by: $f, meta: {x: $x}) { name } b: search(by: {owner: "a", state: $s}) { name } }"#)?
+    check_accepted(r#"query Q($i: ID!) { search(pick: {id: $i}) { name } }"#)?
+    check_accepted(r#"query Q($f: Float!) { search(near: [1, $f]) { ...F } } fragment F on Repository { name }"#)?
+}
+
+test "query error: syntax" { check_error("query Q { viewer { login }", 1, 27, "Expected name, found <EOF> ")? }
+
+test "query error: unknown fields" {
+    check_error("query Q { vewer { login } }", 1, 11, "Query has no field `vewer`", "viewer")?
+    check_error("query Q { viewer { shoeSize } }", 1, 20, "User has no field `shoeSize`")?
+    check_error("query Q { viewer { login: nam } }", 1, 27, "User has no field `nam`", "name")?
+}
+
+test "query error: missing and needless selections" {
+    check_error("query Q { viewer }", 1, 11, "`Query.viewer` returns `User`, so say which of its fields you want")?
+    check_error("query Q { viewer { login { x } } }", 1, 20, "`User.login` returns `String`, which has no fields to select")?
+    check_error("query Q { viewer { } }", 1, 18, "nothing is selected here")?
+}
+
+test "query error: arguments" {
+    check_error(r#"query Q { repository(owner: "a", nme: "b", name: "c") { name } }"#, 1, 34, "`Query.repository` has no argument `nme`", "name")?
+    check_error(r#"query Q { repository(owner: "a") { name } }"#, 1, 11, "`Query.repository` needs the argument `name`")?
+    check_error(r#"query Q { repository(owner: "a", name: "b", name: "c") { name } }"#, 1, 45, "argument `name` is given twice")?
+    check_error("query Q { viewer { login(a: 1) } }", 1, 26, "`User.login` has no argument `a`")?
+}
+
+test "query error: values of the wrong type" {
+    for (args, column, message) in [
+        ("near: [\"a\"]", 25u64, "`Query.search.near` takes `Float`, not a string"),
+        ("near: [null]", 25, "`Query.search.near` takes `Float!`, so it can't be `null`"),
+        ("by: 3", 22, "`Query.search.by` takes `Filter`, not the whole number 3"),
+        ("by: {owner: 3}", 30, "`Filter.owner` takes `String`, not the whole number 3"),
+        ("by: {owner: \"a\", limit: 1.5}", 42, "`Filter.limit` takes `Int`, not the number 1.5"),
+        ("by: {owner: \"a\", limit: 2147483648}", 42, "`Filter.limit` takes `Int`, not the whole number 2147483648"),
+        ("by: {owner: \"a\", state: \"OPEN\"}", 42, "`Filter.state` takes `State`, not a string"),
+        ("by: {}", 22, "`Filter` needs the field `owner`"),
+        ("by: {owner: \"a\", owner: \"b\"}", 35, "field `owner` is given twice"),
+        ("pick: {id: 1, name: \"a\"}", 24, "`Pick` takes exactly one of its fields"),
+        ("pick: {}", 24, "`Pick` takes exactly one of its fields"),
+        ("pick: {id: null}", 29, "`Pick.id` takes `ID!`, so it can't be `null`"),
+    ] {
+        check_error("query Q { search($args) { name } }", 1, column, message)?
+    }
+    check_error("query Q { flag(on: 1) }", 1, 20, "`Query.flag.on` takes `Boolean`, not the whole number 1")?
+}
+
+test "query error: enum values and input fields, with suggestions" {
+    check_error(r#"query Q { search(by: {owner: "a", state: OPNE}) { name } }"#, 1, 42, "enum `State` has no value `OPNE`", "OPEN")?
+    check_error(r#"query Q { search(by: {owner: "a", limt: 1}) { name } }"#, 1, 35, "input type `Filter` has no field `limt`", "limit")?
+}
+
+test "query error: variables that are missing, unused or declared twice" {
+    check_error(r#"query Q($owner: String!) { repository(owner: $ownr, name: $owner) { name } }"#, 1, 46, "`Q` doesn't declare `$$ownr`", "$$owner")?
+    check_error("query Q($$a: Int) { viewer { login } }", 1, 9, "`$$a` is never used")?
+    check_error("query Q($$a: Boolean, $$a: Boolean) { flag(on: $$a) }", 1, 22, "`$$a` is declared twice")?
+    check_error("query Q { search(meta: {x: [$$a]}) { name } }", 1, 29, "`Q` doesn't declare `$$a`")?
+}
+
+test "query error: variable types" {
+    check_error("query Q($$a: Bolean) { flag(on: $$a) }", 1, 13, "there is no type `Bolean`", "Boolean")?
+    check_error("query Q($$a: User) { viewer { login } a: flag(on: $$a) }", 1, 13, "`$$a` must hold a value to send, but `User` is an object type")?
+}
+
+test "query error: variables of the wrong type for their place" {
+    check_error("query Q($$a: Int) { flag(on: $$a) }", 1, 29, "`Query.flag.on` takes `Boolean`, but `$$a` is `Int`")?
+    check_error(r#"query Q($a: String) { repository(owner: $a, name: "b") { name } }"#, 1, 41, "`Query.repository.owner` takes `String!`, but `$$a` is `String`")?
+    check_error(r#"query Q($a: String = null) { repository(owner: $a, name: "b") { name } }"#, 1, 48, "`Query.repository.owner` takes `String!`, but `$$a` is `String`")?
+    check_error("query Q($$a: [Float]) { search(near: $$a) { name } }", 1, 37, "`Query.search.near` takes `[Float!]`, but `$$a` is `[Float]`")?
+    check_error("query Q($$a: Float!) { search(near: $$a) { name } }", 1, 36, "`Query.search.near` takes `[Float!]`, but `$$a` is `Float!`")?
+    check_error("query Q($$a: ID) { search(pick: {id: $$a}) { name } }", 1, 37, "`Pick.id` takes `ID!`, but `$$a` is `ID`")?
+    check_error("query Q($$a: Boolean = 3) { flag(on: $$a) }", 1, 23, "`$$a` takes `Boolean`, not the whole number 3")?
+}
+
+test "query error: unknown fragment" {
+    let text = answer("query Q { viewer { ...Usr ...User } }\nfragment User on User { login }")?
+    assert text == "error: there is no fragment `Usr` in this file\n  q.graphql:1:23\n  did you mean `User`?\n"
+}
+
+test "query error: fragments that don't fit, repeat or go unused" {
+    check_error("query Q { viewer { login } }\nfragment F on User { login }", 2, 10, "fragment `F` is never used")?
+    check_error("query Q { viewer { ...F } }\nfragment F on Repository { name }", 1, 23, "fragment `F` is for `Repository`, but this is `User`")?
+    check_error("query Q { viewer { ...F } }\nfragment F on Usr { login }", 2, 15, "there is no type `Usr`", "User")?
+    check_error("query Q { viewer { ...F } }\nfragment F on State { login }", 2, 15, "fragment `F` must be on an object type, but `State` is an enum")?
+    check_error("query Q { viewer { ...F } }\nfragment F on User { login ...F }", 2, 31, "fragment `F` includes itself")?
+    check_error("query Q { viewer { ...F } }\nfragment F on User { login }\nfragment F on User { name }", 3, 10, "fragment `F` is defined twice")?
+}
+
+test "a mistake in a fragment is reported once, however many queries use it" {
+    check_error("query A { viewer { ...F } }\nquery B { viewer { ...F } }\nfragment F on User { logn }", 3, 22, "User has no field `logn`", "login")?
+}
+
+test "a fragment's variables must be declared by each query that uses it" {
+    check_error(r#"query A($n: Int!) { repository(owner: "a", name: "b") { ...F } }
+query B { repository(owner: "a", name: "b") { ...F } }
+fragment F on Repository { pullRequests(first: $n) { totalCount } }"#, 3, 48, "`B` doesn't declare `$$n`")?
+}
+
+test "query error: one name for two different things" {
+    check_error("query Q { viewer { login login: name } }", 1, 26, "`login` is selected twice with different fields or arguments; give one of them another alias")?
+    check_error("query Q { flag(on: true) flag(on: false) }", 1, 26, "`flag` is selected twice with different fields or arguments; give one of them another alias")?
+    check_accepted(r#"query Q { repository(owner: "a", name: "b") { name } repository(name: "b", owner: "a") { owner { login } } }"#)?
+}
+
+test "query error: operations" {
+    check_error("{ viewer { login } }", 1, 1, "give this query a name, which its function will have")?
+    check_error("query Q { viewer { login } }\nquery Q { viewer { name } }", 2, 7, "operation `Q` is defined twice")?
+    check_error("type A { b: Int }", 1, 1, "a query file can't define types")?
+    check_error("query Q { viewer { login } }\ntype A { b: Int }", 2, 1, "a query file can't define types")?
+    check_error("fragment F on User { login }", 1, 1, "the file has no query or mutation")?
+}
+
+test "query error: a mutation when the schema has none" {
+    let .Ok(s) = read_schema("s", "type Query { a: Int }") else { fail std.NotFound {} }
+    assert read_queries(s, "q", "mutation M { a }") is .Err(list) && list.len() == 1 && list[0].message == "the schema has no mutation type"
+}
+
+test "query error: what is not supported yet" {
+    check_error("subscription S { ticks }", 1, 1, "subscriptions are not supported yet")?
+    check_error("query Q { viewer { ... on User { login } } }", 1, 20, "inline fragments are not supported yet")?
+    check_error("query Q { viewer { login @include(if: true) } }", 1, 26, "`@include` is not supported yet")?
+    check_error("query Q { viewer { ...F @skip(if: true) } }\nfragment F on User { login }", 1, 25, "`@skip` is not supported yet")?
+    check_error("query Q { __schema { types { name } } }", 1, 11, "`__schema` is not supported yet")?
+    check_error("query Q { node(id: 1) { id } }", 1, 11, "`Query.node` returns an interface (`Node`), which is not supported yet")?
+    let pr: str = r#"query Q { repository(owner: "a", name: "b") { pullRequests { nodes { "#
+    check_error("${pr}subject { __typename } } } } }", 1, 70, "`PullRequest.subject` returns a union (`Subject`), which is not supported yet")?
+    check_error("query Q { viewer { ...F } }\nfragment F on Actor { login }", 2, 15, "fragment `F` is on an interface (`Actor`), which is not supported yet")?
+}
+
+test "one typo doesn't make its variables or fragments look unused" {
+    check_error("query Q($$a: Int) { vewer(x: $$a) { ...F } }\nfragment F on User { login }", 1, 20, "Query has no field `vewer`", "viewer")?
+}
+
+test "several mistakes come in the order of the file" {
+    let text = answer("query Q {\n  viewer { nam }\n  flag(on: 1)\n  vewer { login }\n}")?
+    assert text == "error: User has no field `nam`\n  q.graphql:2:12\n  did you mean `name`?\nerror: `Query.flag.on` takes `Boolean`, not the whole number 1\n  q.graphql:3:12\nerror: Query has no field `vewer`\n  q.graphql:4:3\n  did you mean `viewer`?\n"
+}

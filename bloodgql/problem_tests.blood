@@ -1,0 +1,25 @@
+namespace bloodgql
+
+test "distance counts edits, and a swap as one" {
+    for (a, b, want) in [("title", "title", 0u64), ("titel", "title", 1), ("name", "nam", 1), ("", "abc", 3), ("abc", "", 3), ("kitten", "sitting", 3)] {
+        assert distance(a, b) == want && distance(b, a) == want
+    }
+}
+
+test "nearest finds typos and refuses guesses" {
+    let names: Vec<str> = ["number", "title", "titles", "url"]
+    assert nearest("titel", names) == .Some("title")
+    assert nearest("TITLE", names) == .Some("title")
+    assert nearest("numbr", names) == .Some("number")
+    assert nearest("author", names).is_none()
+    assert nearest("x", []).is_none()
+}
+
+test "nearest keeps the first of equally close names" {
+    assert nearest("cat", ["car", "bat"]) == .Some("car")
+}
+
+test "a problem renders as in the README" {
+    let p = Problem { file: "queries/open_prs.graphql", line: 4, column: 22, message: "PullRequest has no field `titel`", suggestion: .Some("title") }
+    assert p.render() == "error: PullRequest has no field `titel`\n  queries/open_prs.graphql:4:22\n  did you mean `title`?\n"
+}

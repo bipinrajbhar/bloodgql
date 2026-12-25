@@ -1,0 +1,138 @@
+namespace bloodgql
+
+const SHOP: str = r#"
+type Query { item(id: ID!, by: Filter): Item, items: [Item!]! }
+type Item { id: ID!, name: String, price: Float!, madeAt: Date!, extra: Any, kind: Kind, parent: Item }
+enum Kind { NEW IN_USE }
+input Filter { kind: Kind, not: Filter }
+input Other { a: Int }
+scalar Date
+scalar Any
+"#
+
+priv fn made(config: str, queries: [Source]) -> str {
+    let schema = match move read_schema("schema.graphql", SHOP) {
+        .Ok(s) => move s
+        .Err(_) => { return "bad schema" }
+    }
+    let settings = match move read_config(schema, "bloodgql.json", config) {
+        .Ok(c) => move c
+        .Err(list) => { return std.text.join([p.render() for p in list], "") }
+    }
+    match move generate(schema, settings, "app.gen", queries) {
+        .Ok(files) => std.text.join(["== ${f.path}\n${f.text}" for f in files], "")
+        .Err(list) => std.text.join([p.render() for p in list], "")
+    }
+}
+
+priv fn one(query: str) -> str { made("{}", [Source { path: "queries/a.graphql", text: query.clone() }]) }
+
+test "generate: a result has the selected fields and no others" {
+    let out = one("query A { items { name } }")
+    assert out.contains("pub struct Items {\n    pub name: Option<str>,\n}")
+    assert !out.contains("price")
+}
+
+test "generate: only fields that can be null are options" {
+    let out = one("query A { items { id name price kind parent { id } } }")
+    assert out.contains("pub items: Vec<Items>,")
+    assert out.contains("pub id: str,")
+    assert out.contains("pub price: f64,")
+    assert out.contains("pub kind: Option<app.gen.Kind>,")
+    assert out.contains("pub parent: Option<ItemsParent>,")
+}
+
+test "generate: an alias names the field and its struct" {
+    let out = one("query A { firstOnes: items { label: name } }")
+    assert out.contains("@std.Json(rename: \"firstOnes\") pub first_ones: Vec<FirstOnes>,")
+    assert out.contains("pub label: Option<str>,")
+}
+
+test "generate: a scalar is raw JSON until it is mapped" {
+    let query = "query A { items { madeAt extra } }"
+    let queries = [Source { path: "queries/a.graphql", text: query }]
+    assert made("{}", queries).contains("pub made_at: std.json.Value,")
+    let mapped = made("{\"scalars\": {\"Date\": \"str\"}}", queries)
+    assert mapped.contains("pub made_at: str,")
+    assert mapped.contains("pub extra: Option<std.json.Value>,")
+}
+
+test "generate: only the types that a query uses are written" {
+    assert !one("query A { items { id } }").contains("gen/types.blood")
+    let out = one("query A($$by: Filter) { item(id: 1, by: $$by) { id } }")
+    assert out.contains("pub struct Filter {")
+    assert out.contains("pub enum Kind {")
+    assert !out.contains("struct Other")
+}
+
+test "generate: the order of the query files makes no difference" {
+    let a = Source { path: "queries/a.graphql", text: "query A { items { kind } }" }
+    let b = Source { path: "queries/b.graphql", text: "query B($$f: Filter) { item(id: 1, by: $$f) { id } }" }
+    let c = Source { path: "queries/c.graphql", text: "query C { items { id } }" }
+    let first = made("{}", [a.clone(), b.clone(), c.clone()])
+    assert first.contains("== gen/a.graphql.blood")
+    assert first.contains("== gen/types.blood")
+    assert first == made("{}", [c.clone(), a.clone(), b.clone()])
+    assert first == made("{}", [b.clone(), c.clone(), a.clone()])
+}
+
+test "generate: the text sent has only the fragments that are used" {
+    let out = one("query A { items { ...One } }\nquery B { items { id } }\nfragment One on Item { ...Two }\nfragment Two on Item { id }")
+    let parts = out.split("\nnamespace ")
+    assert parts[1].contains("fragment One on Item")
+    assert parts[1].contains("fragment Two on Item")
+    assert !parts[2].contains("fragment")
+}
+
+test "generate error: two operations with one name in Blood" {
+    let out = made("{}", [
+        Source { path: "queries/b.graphql", text: "\nquery open_items { items { id } }" },
+        Source { path: "queries/a.graphql", text: "query OpenItems { items { id } }" },
+    ])
+    assert out == "error: operation `open_items` gets the same name in Blood (`open_items`) as `OpenItems`\n  queries/b.graphql:2:7\n"
+}
+
+test "generate error: mistakes in every file are listed" {
+    let out = made("{}", [
+        Source { path: "queries/b.graphql", text: "query B { items { nam } }" },
+        Source { path: "queries/a.graphql", text: "query A { item { id } }" },
+    ])
+    assert out.contains("queries/a.graphql:1:11")
+    assert out.contains("Item has no field `nam`\n  queries/b.graphql:1:19\n  did you mean `name`?")
+}
+
+priv fn config_error(text: str) -> str { made(text, []) }
+
+test "config error: not JSON" { assert config_error("{").contains("bloodgql.json:1:2") }
+
+test "config error: an unknown setting" { assert config_error("{\"scalar\": {}}").starts_with("error: ") }
+
+test "config error: an unknown scalar" {
+    assert config_error("{\"scalars\": {\n  \"Dat\": \"str\"}}") == "error: the schema has no custom scalar `Dat`\n  bloodgql.json:2:3\n  did you mean `Date`?\n"
+}
+
+test "config error: a type or namespace that isn't a name" {
+    assert config_error("{\"scalars\": {\"Date\": \"str, x: i32\"}}").contains("can't be the type of `Date`")
+    assert config_error("{\"namespace\": \"a b\"}").contains("can't be a namespace")
+    assert config_error("{\"namespace\": \"app.match\"}").contains("can't be a namespace")
+}
+
+test "names: words, keywords and names that are taken" {
+    assert snake("pullRequests") == "pull_requests"
+    assert snake("HTTPServerURL") == "http_server_url"
+    assert snake("__typename") == "typename"
+    assert snake("_9") == "x9"
+    assert camel("IN_PROGRESS") == "InProgress"
+    assert camel("users_order") == "UsersOrder"
+    assert escaped("type") == "r#type"
+    assert escaped("title") == "title"
+    let taken: Set<str> = ["a"]
+    assert free_name(mut taken, "a") == "a2"
+    assert free_name(mut taken, "a") == "a3"
+}
+
+test "generate: each operation has a function that sends it" {
+    let good = one("query OpenItems { items { id } }\nquery Http { items { id } }")
+    assert good.contains("bloodgql.client.send<Variables, Data>(to, \"OpenItems\", QUERY, move variables)")
+    assert good.contains("namespace app.gen.http_operation")
+}

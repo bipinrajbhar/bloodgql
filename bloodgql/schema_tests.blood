@@ -1,0 +1,149 @@
+namespace bloodgql
+
+const SMALL: str = r#"
+"A place for code"
+type Repository implements Node {
+  id: ID!
+  pullRequests(states: [PullRequestState!], first: Int = 10): PullRequestConnection!
+}
+type PullRequestConnection { nodes: [PullRequest] }
+type PullRequest { number: Int!, title: String!, mergedAt: DateTime }
+interface Node { id: ID! }
+union Result = Repository | PullRequest
+enum PullRequestState { OPEN CLOSED MERGED }
+input Filter { owner: String!, limit: Int! = 5, nested: [Filter!] }
+input Pick @oneOf { id: ID, name: String }
+scalar DateTime
+type Query { repository(owner: String!, name: String!): Repository, search(by: Filter, pick: Pick): [Result!]! }
+"#
+
+/// Every problem of a schema that must be refused, as the user sees it.
+priv fn problems(text: str) -> str {
+    match read_schema("schema.graphql", text) {
+        .Ok(_) => "accepted"
+        .Err(list) => std.text.join([p.render() for p in list], "")
+    }
+}
+
+priv fn check_problem(text: str, line: u64, column: u64, message: str, suggestion: str = "") {
+    let want = "error: $message\n  schema.graphql:$line:$column\n"
+    if !suggestion.is_empty() { want.push("  did you mean `$suggestion`?\n") }
+    assert problems(text) == want
+}
+
+test "a schema keeps its types, fields, arguments and nullability" {
+    let .Ok(s) = read_schema("schema.graphql", SMALL) else { fail std.NotFound {} }
+    assert s.query == "Query" && s.mutation.is_none() && s.subscription.is_none()
+    let .Some(repo) = s.find("Repository") else { fail std.NotFound {} }
+    assert repo.kind == .Object && repo.fields.len() == 2
+    assert repo.links.len() == 1 && repo.links[0].name == "Node"
+    let .Some(prs) = repo.field("pullRequests") else { fail std.NotFound {} }
+    assert prs.kind.text() == "PullRequestConnection!"
+    assert prs.args[0].name == "states" && prs.args[0].kind.text() == "[PullRequestState!]"
+    assert prs.args[0].kind.base() == "PullRequestState"
+    assert prs.args[1].has_default && !prs.args[1].is_required()
+    assert repo.field("missing").is_none() && s.find("Missing").is_none()
+}
+
+test "enums, inputs, unions and scalars are read" {
+    let .Ok(s) = read_schema("schema.graphql", SMALL) else { fail std.NotFound {} }
+    assert s.find("PullRequestState") is .Some(e) && std.text.join([v.name.clone() for v in e.values], " ") == "OPEN CLOSED MERGED"
+    let .Some(filter) = s.find("Filter") else { fail std.NotFound {} }
+    assert filter.kind == .Input && !filter.one_of
+    assert filter.inputs[0].is_required() && !filter.inputs[1].is_required() && !filter.inputs[2].is_required()
+    assert s.find("Pick") is .Some(p) && p.one_of
+    assert s.find("Result") is .Some(u) && u.kind == .Union && u.links.len() == 2
+    assert s.find("DateTime") is .Some(d) && d.kind == .Scalar && !d.builtin
+    assert s.find("ID") is .Some(id) && id.builtin
+}
+
+test "schema blocks and extensions apply in any order" {
+    let .Ok(s) = read_schema("schema.graphql", "extend type Root { b: Int }\ntype Root { a: Int }\ntype Change { c: Int }\nschema { query: Root }\nextend schema { mutation: Change }\n") else { fail std.NotFound {} }
+    assert s.query == "Root" && s.mutation == .Some("Change")
+    assert s.find("Root") is .Some(r) && r.fields.len() == 2 && r.fields[1].name == "b"
+}
+
+test "a type named Mutation is not a root when the schema block leaves it out" {
+    let .Ok(s) = read_schema("schema.graphql", "schema { query: Query }\ntype Query { a: Int }\ntype Mutation { b: Int }") else { fail std.NotFound {} }
+    assert s.mutation.is_none()
+}
+
+test "a printed built-in scalar is accepted" {
+    assert problems("scalar ID\ntype Query { a: ID }") == "accepted"
+}
+
+test "error: syntax" {
+    check_problem("type Query {\n  a Int\n}", 2, 5, "Expected :, found Name Int")
+}
+
+test "error: unknown type, with a suggestion" {
+    check_problem("type Query { a: Reposotory }\ntype Repository { b: Int }", 1, 17, "there is no type `Reposotory`", "Repository")
+}
+
+test "error: unknown type with nothing close" {
+    check_problem("type Query { a: Elephant }", 1, 17, "there is no type `Elephant`")
+}
+
+test "error: unknown argument type" {
+    check_problem("type Query { a(b: Strin): Int }", 1, 19, "there is no type `Strin`", "String")
+}
+
+test "error: extending an unknown type" {
+    check_problem("type Query { a: Int }\nextend type Usr { b: Int }\ntype User { c: Int }", 2, 13, "there is no type `Usr`", "User")
+}
+
+test "error: extending as another kind" {
+    check_problem("type Query { a: Int }\nextend enum Query { B }", 2, 13, "`Query` is an object type, so it can't be extended as an enum")
+}
+
+test "error: duplicate type, field, argument, enum value and input field" {
+    check_problem("type Query { a: Int }\ntype Query { b: Int }", 2, 6, "type `Query` is defined twice")
+    check_problem("type Query { a: Int, a: Int }", 1, 22, "field `a` is defined twice")
+    check_problem("type Query { a(b: Int, b: Int): Int }", 1, 24, "argument `b` is defined twice")
+    check_problem("type Query { a: Int }\nenum E { X X }", 2, 12, "enum value `X` is defined twice")
+    check_problem("type Query { a: Int }\ninput I { x: Int, x: Int }", 2, 19, "field `x` is defined twice")
+}
+
+test "error: a field added twice by an extension" {
+    check_problem("type Query { a: Int }\nextend type Query { a: Int }", 2, 21, "field `a` is defined twice")
+}
+
+test "error: input and output types mixed up" {
+    check_problem("type Query { a(b: Query): Int }", 1, 19, "`Query.a.b` takes a value, but `Query` is an object type")
+    check_problem("type Query { a: I }\ninput I { b: Int }", 1, 17, "`Query.a` returns a value, but `I` is an input type")
+    check_problem("type Query { a: Int }\ninput I { b: Query }", 2, 14, "`I.b` takes a value, but `Query` is an object type")
+}
+
+test "error: roots" {
+    check_problem("type User { a: Int }", 1, 1, "the schema has no query type")
+    check_problem("schema { query: Query, query: Query }\ntype Query { a: Int }", 1, 24, "the schema sets `query` twice")
+    check_problem("schema { query: Quer }\ntype Query { a: Int }", 1, 17, "there is no type `Quer`", "Query")
+    check_problem("schema { query: E }\nenum E { A }", 1, 17, "the query root must be an object type, but `E` is an enum")
+    check_problem("schema { query: Query }\nschema { mutation: Query }\ntype Query { a: Int }", 2, 1, "the file has more than one `schema`")
+}
+
+test "error: empty types" {
+    check_problem("type Query", 1, 6, "type `Query` has no fields")
+    check_problem("type Query { a: Int }\nunion U", 2, 7, "union `U` has no members")
+    check_problem("type Query { a: Int }\nenum E", 2, 6, "enum `E` has no values")
+    check_problem("type Query { a: Int }\ninput I", 2, 7, "input type `I` has no fields")
+}
+
+test "error: interfaces and unions of the wrong kind" {
+    check_problem("type Query implements E { a: Int }\nenum E { A }", 1, 23, "`E` is an enum, but `Query` needs an interface here")
+    check_problem("type Query { a: Int }\nunion U = Int", 2, 11, "`Int` is a scalar, but `U` needs an object type here")
+}
+
+test "error: reserved names and queries in a schema file" {
+    check_problem("type Query { a: Int }\nenum __E { A }", 2, 6, "type names that start with `__` belong to GraphQL itself")
+    check_problem("type Query { a: Int }\nquery Q { a }", 2, 1, "a schema file can't contain queries or fragments")
+}
+
+test "several mistakes are all reported, in the order of the file" {
+    let text = problems("type Query {\n  a: Strng\n  b(c: Query): Int\n  a: Int\n}")
+    assert text == "error: there is no type `Strng`\n  schema.graphql:2:6\n  did you mean `String`?\nerror: `Query.b.c` takes a value, but `Query` is an object type\n  schema.graphql:3:8\nerror: field `a` is defined twice\n  schema.graphql:4:3\n"
+}
+
+test "columns count characters, not bytes" {
+    check_problem("type Query { \"é\" a: Nope }", 1, 21, "there is no type `Nope`")
+}

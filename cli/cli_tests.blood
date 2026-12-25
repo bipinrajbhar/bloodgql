@@ -1,0 +1,208 @@
+namespace bloodgql.cli
+
+const SCHEMA_TEXT: str = "type Query { items: [Item!]! }\ntype Item { id: ID!, title: String!, kind: Kind }\nenum Kind { A B }\n"
+
+/// What a command printed, and its exit status.
+priv struct Ran { status: u8, out: str, err: str }
+
+priv fn ran(command: str) -> Ran needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let status = run("/app", [command.clone()])?
+        Ran { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic("/app/$path", text)? }
+
+priv fn project() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app/queries")?
+    put("package.blood", "Package { name: \"my-app\" }")?
+    put("schema.graphql", SCHEMA_TEXT)?
+    put("queries/a.graphql", "query A { items { id kind } }")?
+    put("queries/b.graphql", "query B { items { title } }")?
+}
+
+/// Every file in gen/ with its text.
+priv fn snapshot() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists("/app/gen")? { return "" }
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("/app/gen")?]
+    names.sort()
+    let out: str = ""
+    for n in names { out.push("== $n\n${std.sys.Fs.read_text("/app/gen/$n")?}") }
+    out
+}
+
+test "generate writes the files, and then has nothing to do" {
+    provide { std.sys.MemFs } {
+        project()?
+        let first = ran("generate")?
+        assert first.status == 0
+        assert first.out == "wrote gen/a.graphql.blood\nwrote gen/b.graphql.blood\nwrote gen/types.blood\n"
+        let files = snapshot()?
+        assert files.contains("namespace my_app.gen.a\n")
+        assert ran("generate")?.out == "gen/ is up to date.\n"
+        assert ran("check")?.status == 0
+        assert snapshot()? == files
+    }
+}
+
+test "generate removes its own old files and no others" {
+    provide { std.sys.MemFs } {
+        project()?
+        let _ = ran("generate")?
+        put("gen/mine.blood", "// my own")?
+        std.sys.Fs.remove("/app/queries/b.graphql")?
+        let check = ran("check")?
+        assert check.status == 1
+        assert check.err.contains("gen/b.graphql.blood has no query file any more")
+        assert ran("generate")?.out == "removed gen/b.graphql.blood\n"
+        assert std.sys.Fs.read_text("/app/gen/mine.blood")? == "// my own"
+    }
+}
+
+test "check reports missing and old files and writes nothing" {
+    provide { std.sys.MemFs } {
+        project()?
+        let missing = ran("check")?
+        assert missing.status == 1
+        assert missing.err.contains("error: gen/a.graphql.blood is missing")
+        assert !std.sys.Fs.exists("/app/gen")?
+        let _ = ran("generate")?
+        put("queries/a.graphql", "query A { items { title } }")?
+        let before = snapshot()?
+        let old = ran("check")?
+        assert old.status == 1
+        assert old.err.contains("error: gen/a.graphql.blood is out of date")
+        assert snapshot()? == before
+    }
+}
+
+/// Runs both commands on a broken project, and gives the error if neither changed a file.
+priv fn refused() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let before = snapshot()?
+    let made = ran("generate")?
+    let checked = ran("check")?
+    if made.status != 1 || checked.status != 1 { return "it was accepted" }
+    if snapshot()? != before { return "files changed" }
+    if made.err != "${checked.err}\nNo files were changed.\n" { return "the commands differ:\n${made.err}\n${checked.err}" }
+    checked.err.clone()
+}
+
+test "a mistake in one query leaves every file as it was" {
+    provide { std.sys.MemFs } {
+        project()?
+        let _ = ran("generate")?
+        put("queries/a.graphql", "query A { items { title } }")?
+        put("queries/b.graphql", "query B {\n  items { titel }\n}")?
+        assert refused()? == "error: Item has no field `titel`\n  queries/b.graphql:2:11\n  did you mean `title`?\n"
+    }
+}
+
+test "a broken project is refused: no schema, a bad schema, bad settings, no queries" {
+    provide { std.sys.MemFs } {
+        project()?
+        let _ = ran("generate")?
+        put("bloodgql.json", "[]")?
+        assert refused()?.contains("bloodgql.json:1:")
+        std.sys.Fs.remove("/app/bloodgql.json")?
+        put("schema.graphql", "type Query { items: Itm }\ntype Item { id: ID }")?
+        assert refused()?.contains("schema.graphql:1:21")
+        std.sys.Fs.remove("/app/schema.graphql")?
+        assert refused()? == "error: there is no schema.graphql here\n"
+        put("schema.graphql", SCHEMA_TEXT)?
+        std.sys.Fs.remove("/app/queries/a.graphql")?
+        std.sys.Fs.remove("/app/queries/b.graphql")?
+        assert refused()? == "error: there are no .graphql files in queries/\n"
+    }
+}
+
+test "a file that someone else wrote is not replaced" {
+    provide { std.sys.MemFs } {
+        project()?
+        std.sys.Fs.make_dir_all("/app/gen")?
+        put("gen/types.blood", "// my own")?
+        assert refused()?.contains("gen/types.blood wasn't generated by bloodgql")
+    }
+}
+
+/// Can't put the last file in its place.
+priv layer LastRenameFails: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to.ends_with("/types.blood") { fail std.sys.io(.Denied, to) }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+/// Can't write the last file at all, as on a full disk.
+priv layer LastWriteFails: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if to.display_safe().ends_with("/types.blood.bloodgql-new") { fail std.sys.io(.Other { code: 28 }, "types") }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+/// Can't remove an old generated file.
+priv layer RemoveFails: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.ends_with("/b.graphql.blood") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+test "a failure halfway through puts every file back" {
+    provide { std.sys.MemFs } {
+        project()?
+        let _ = ran("generate")?
+        put("queries/a.graphql", "query A { items { id title kind } }")?
+        put("queries/c.graphql", "query C { items { id } }")?
+        put("schema.graphql", SCHEMA_TEXT.replace("A B", "A B C"))?
+        let before = snapshot()?
+
+        let rename = provide { LastRenameFails } { ran("generate")? }
+        assert rename.status == 1
+        assert rename.err == "error: can't write gen/types.blood: permission denied\n\nNo files were changed.\n"
+        assert snapshot()? == before
+
+        let write = provide { LastWriteFails } { ran("generate")? }
+        assert write.status == 1
+        assert write.err.starts_with("error: can't write gen/types.blood: system error 28")
+        assert snapshot()? == before
+
+        std.sys.Fs.remove("/app/queries/b.graphql")?
+        let removal = provide { RemoveFails } { ran("generate")? }
+        assert removal.status == 1
+        assert removal.err.starts_with("error: can't remove gen/b.graphql.blood: permission denied")
+        assert snapshot()? == before
+
+        assert ran("generate")?.status == 0
+        assert snapshot()? != before
+    }
+}
+
+test "a wrong command shows how to use it" {
+    provide { std.sys.MemFs } {
+        let wrong = ran("generat")?
+        assert wrong.status == 2
+        assert wrong.err.contains("there is no command `generat`")
+        assert ran("help")?.out.contains("usage: bloodgql")
+    }
+}
+
+test "the package's name comes from its own line" {
+    assert package_name("// name: \"no\"\nPackage {\n  deps: [Dep { name: \"no\" }]\n  name: \"my-app\"\n}") == .Some("my_app")
+    assert package_name("Package { version: \"1\" }").is_none()
+}
+
+test "the saved files of the sample and the demo are what generate makes today" {
+    provide { std.sys.SystemFs } {
+        for folder in ["sample", "demo"] {
+            let p = plan(folder)?
+            for c in p.changed { let _ = dbg("out of date: $folder/${c.path}") }
+            assert p.changed.is_empty()
+            assert p.stale.is_empty()
+        }
+    }
+}

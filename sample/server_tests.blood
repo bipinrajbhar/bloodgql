@@ -1,0 +1,156 @@
+/// The generated functions against a server on this machine. No network or token is needed.
+namespace sample
+
+/// What the client below needs.
+priv bundle Here = { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.tasks.PoolTasks, http.LiteralLookup }
+
+/// For a client that may talk to this machine without TLS. `http.Client.Host` refuses to.
+priv const LOCAL: http.ClientReactorConfig = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+
+/// What a call got, and what the server saw.
+priv struct Exchange<T> { result: Result<T, bloodgql.client.Error<T>>, seen: str }
+
+/// Takes one connection, reads one request, sends `reply` byte for byte and hangs up.
+priv fn answer_once(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer { std.sys.Net.close_quiet(move peer) }
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if (try text.find("\r\n\r\n")) is .Ok(end) {
+            let want: u64 = 0
+            let head = text[0..end].clone()
+            for line in head.split("\r\n") {
+                if line.lower().starts_with("content-length: ") { want = std.text.parse_u64(line[16..]) ?? 0 }
+            }
+            if got.len() >= end + 4 + want { break }
+        }
+        if std.sys.Net.recv_upto(peer, mut got, 65536)? == 0 { break }
+    }
+    std.sys.Net.send(peer, reply)?
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn reply(status: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn open_prs(raw: str) -> Exchange<sample.gen.open_prs.Data>
+    needs { http.Client, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, bloodgql.client.HeaderError, std.Malformed } {
+    let listener = http.listen(0)?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let port = std.sys.Net.local_port(listener)?
+    let to = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SAMPLE_TOKEN", "s3cret-token")])?) } {
+        bloodgql.client.Endpoint.new("http://127.0.0.1:$port/graphql").with_token_from("SAMPLE_TOKEN")?
+    }
+    scope {
+        let server = fork { answer_once(listener, raw)? }
+        let result = sample.gen.open_prs.send(to, sample.gen.open_prs.Variables { owner: "o\"} evil", repo: "r" })
+        let seen = match move std.tasks.Task.join(move server) { .Ok(s) => move s, .Err(_) => "" }
+        Exchange { result: move result, seen: move seen }
+    }
+}
+
+const GOOD: str = r#"{"repository":{"pullRequests":{"nodes":[{"number":7,"title":"Fix"}]}}}"#
+
+test "server: a query sends its variables as JSON, and gives its data" {
+    provide { Here, http.Client.Reactor(LOCAL) } {
+        let x = open_prs(reply("200 OK", "{\"data\":$GOOD}"))?
+        let .Ok(data) = x.result else { assert false; return }
+        let .Some(repository) = data.repository else { assert false; return }
+        let .Some(nodes) = repository.pull_requests.nodes else { assert false; return }
+        let .Some(first) = nodes[0] else { assert false; return }
+        assert first.title == "Fix"
+
+        assert x.seen.starts_with("POST /graphql HTTP/1.1\r\n")
+        let head = x.seen.lower()
+        assert head.contains("\r\nauthorization: bearer s3cret-token\r\n")
+        assert head.contains("\r\ncontent-type: application/json")
+        assert head.contains("\r\nuser-agent: bloodgql\r\n")
+        // The value with a quote in it is in the variables and not in the query.
+        assert x.seen.contains(r#""operationName":"OpenPrs","variables":{"owner":"o\"} evil","repo":"r"}"#)
+        assert x.seen.contains(r#"{"query":"query OpenPrs($owner: String!, $repo: String!)"#)
+    }
+}
+
+test "server: a bad status is its own error" {
+    provide { Here, http.Client.Reactor(LOCAL) } {
+        let x = open_prs(reply("401 Unauthorized", "{\"message\":\"Bad credentials\"}"))?
+        let .Err(e) = x.result else { assert false; return }
+        let .Status { status, body } = e else { assert false; return }
+        assert status == 401
+        assert body == "{\"message\":\"Bad credentials\"}"
+        assert e.describe() == "the server answered with status 401: {\"message\":\"Bad credentials\"}"
+    }
+}
+
+test "server: a redirect is a bad status, and the token goes nowhere else" {
+    provide { Here, http.Client.Reactor(LOCAL) } {
+        let x = open_prs("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        let .Err(e) = x.result else { assert false; return }
+        let .Status { status, .. } = e else { assert false; return }
+        assert status == 302
+    }
+}
+
+test "server: an answer that isn't JSON is its own error" {
+    provide { Here, http.Client.Reactor(LOCAL) } {
+        for body in ["<html>", "", "{\"data\":", "[]", "{}", "{\"data\":null}", "{\"data\":{\"repository\":{}}}", "{\"data\":null,\"errors\":[]}"] {
+            let x = open_prs(reply("200 OK", body))?
+            let .Err(e) = x.result else { assert false; return }
+            assert e is .InvalidJson { .. }
+        }
+        // The reason names the field that doesn't fit.
+        let x = open_prs(reply("200 OK", "{\"data\":{\"repository\":{}}}"))?
+        let .Err(e) = x.result else { assert false; return }
+        assert e.describe().contains("pullRequests")
+    }
+}
+
+test "server: errors come with the data that was sent" {
+    provide { Here, http.Client.Reactor(LOCAL) } {
+        let x = open_prs(reply("200 OK", "{\"data\":$GOOD,\"errors\":[{\"message\":\"slow\",\"path\":[\"repository\",0],\"locations\":[{\"line\":2,\"column\":3}],\"extensions\":{\"code\":\"X\"}},{\"message\":\"two\"}]}"))?
+        let .Err(e) = x.result else { assert false; return }
+        assert e.describe() == "slow; two"
+        let .Graphql { errors, data, unreadable } = e else { assert false; return }
+        assert errors.len() == 2
+        assert errors[0].locations is .Some(at) && at[0].line == 2
+        assert std.json.encode(errors[0].path) == "[\"repository\",0]"
+        assert data is .Some(d) && d.repository.is_some()
+        assert unreadable.is_none()
+    }
+}
+
+test "server: errors without data, or with data that doesn't fit" {
+    provide { Here, http.Client.Reactor(LOCAL) } {
+        for body in ["{\"errors\":[{\"message\":\"no\"}]}", "{\"data\":null,\"errors\":[{\"message\":\"no\"}]}"] {
+            let x = open_prs(reply("200 OK", body))?
+            let .Err(e) = x.result else { assert false; return }
+            assert e is .Graphql { data: .None, unreadable: .None, .. }
+        }
+        let y = open_prs(reply("200 OK", "{\"data\":{\"repository\":{}},\"errors\":[{\"message\":\"no\"}]}"))?
+        let .Err(e) = y.result else { assert false; return }
+        assert e is .Graphql { data: .None, unreadable: .Some(_), .. }
+    }
+}
+
+test "server: hanging up early is a network failure" {
+    provide { Here, http.Client.Reactor(LOCAL) } {
+        for raw in ["", "HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"data\":"] {
+            let x = open_prs(raw)?
+            let .Err(e) = x.result else { assert false; return }
+            assert e is .Network { .. }
+            assert !e.describe().contains("s3cret")
+        }
+    }
+}
+
+test "server: nobody listening is a network failure" {
+    provide { Here, http.Client.Reactor(LOCAL) } {
+        let listener = http.listen(0)?
+        let port = std.sys.Net.local_port(listener) ?? 1
+        std.sys.Net.close(move listener)?
+        let sent = sample.gen.open_prs.send(bloodgql.client.Endpoint.new("http://127.0.0.1:$port/"), sample.gen.open_prs.Variables { owner: "o", repo: "r" })
+        assert sent is .Err(.Network { .. })
+    }
+}

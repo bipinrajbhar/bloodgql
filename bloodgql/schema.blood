@@ -1,0 +1,375 @@
+/// The types of an API, read from its `schema.graphql`.
+namespace bloodgql
+
+@derive(Copy, Eq, Show)
+pub enum TypeKind { Scalar, Object, Interface, Union, Enum, Input }
+
+/// A type as a field or argument writes it, such as `[User!]!`.
+@derive(Eq)
+pub enum TypeRef {
+    Named { name: str, at: u64 }
+    List(TypeRef)
+    NonNull(TypeRef)
+}
+
+/// The type's name without its lists and exclamation marks.
+pub fn TypeRef.base(t: TypeRef) -> str {
+    match t {
+        .Named { name, .. } => name.clone(),
+        .List(inner) | .NonNull(inner) => inner.base(),
+    }
+}
+
+/// The type as GraphQL writes it.
+pub fn TypeRef.text(t: TypeRef) -> str {
+    match t {
+        .Named { name, .. } => name.clone(),
+        .List(inner) => "[${inner.text()}]",
+        .NonNull(inner) => "${inner.text()}!",
+    }
+}
+
+/// An argument, or a field of an input type.
+pub struct InputDef { pub name: str, pub kind: TypeRef, pub has_default: bool, pub at: u64 }
+
+/// Whether a caller has to give a value.
+pub fn InputDef.is_required(i: InputDef) -> bool { i.kind is .NonNull(_) && !i.has_default }
+
+pub struct FieldDef { pub name: str, pub args: Vec<InputDef>, pub kind: TypeRef, pub at: u64 }
+
+/// A name with its place in the file.
+pub struct Named { pub name: str, pub at: u64 }
+
+pub struct TypeDef {
+    pub name: str,
+    pub kind: TypeKind,
+    pub at: u64,
+    /// For objects and interfaces.
+    pub fields: Vec<FieldDef> = [],
+    /// For input types.
+    pub inputs: Vec<InputDef> = [],
+    /// For enums.
+    pub values: Vec<Named> = [],
+    /// The interfaces of an object or interface, or the members of a union.
+    pub links: Vec<Named> = [],
+    /// An input type that takes exactly one of its fields (`@oneOf`).
+    pub one_of: bool = false,
+    /// One of GraphQL's own five scalars.
+    pub builtin: bool = false,
+}
+
+pub struct Schema {
+    /// In the order of the file, after GraphQL's own scalars.
+    pub types: Vec<TypeDef>,
+    priv index: Map<str, u64>,
+    pub query: str,
+    pub mutation: Option<str>,
+    pub subscription: Option<str>,
+}
+
+pub fn Schema.find(s: Schema, name: str) -> Option<view TypeDef> {
+    let .Some(i) = s.index.get_view(name) else { return .None }
+    s.types.get_view(i)
+}
+
+pub fn TypeDef.field(t: TypeDef, name: str) -> Option<view FieldDef> {
+    let .Some(i) = t.fields.find_index({ f => f.name == name }) else { return .None }
+    t.fields.get_view(i)
+}
+
+const BUILTIN: [str; 5] = ["Int", "Float", "String", "Boolean", "ID"]
+
+/// Reads a schema. A schema with mistakes gives all of them, in the order of the file.
+pub fn read_schema(file: str, text: str) -> Result<Schema, Vec<Problem>> {
+    let tree = match move graphql.parse_with(text, graphql.Options { source: file.clone() }) {
+        .Ok(t) => move t,
+        .Err(e) => {
+            return .Err([Problem { file: file.clone(), line: e.position.line, column: e.position.column, message: e.message.clone() }])
+        }
+    }
+    let r = Reader {}
+    for name in BUILTIN { r.add(TypeDef { name: name.clone(), kind: .Scalar, at: 0, builtin: true }) }
+    // Extensions may come before the type that they extend.
+    for def in tree.root.children { r.definition(def) }
+    for def in tree.root.children { r.extension(def) }
+    r.default_roots()
+    r.check()
+    if !r.findings.is_empty() { return .Err(located(file, text, move r.findings)) }
+    .Ok(Schema { types: move r.types, index: move r.index, query: r.root("query") ?? "", mutation: r.root("mutation"), subscription: r.root("subscription") })
+}
+
+priv struct Root { operation: str, name: str, at: u64 }
+
+priv struct Reader {
+    types: Vec<TypeDef> = [],
+    index: Map<str, u64> = [],
+    roots: Vec<Root> = [],
+    /// Whether the file has a `schema { .. }`, which turns off the default root names.
+    has_schema: bool = false,
+    findings: Vec<Finding> = [],
+}
+
+priv fn start(n: graphql.Node) -> u64 {
+    if n.span is .Some(s) { s.start } else { 0 }
+}
+
+/// The definition's name, and where that name stands.
+priv fn name_of(n: graphql.Node) -> Named {
+    for c in n.children {
+        if c.role == .Name { return Named { name: c.value.clone(), at: start(c) } }
+    }
+    Named { name: "", at: start(n) }
+}
+
+priv fn type_ref(n: graphql.Node) -> TypeRef {
+    match n.kind {
+        .ListType => .List(type_ref(n.children[0])),
+        .NonNullType => .NonNull(type_ref(n.children[0])),
+        _ => {
+            let named = name_of(n)
+            .Named { name: named.name.clone(), at: named.at }
+        }
+    }
+}
+
+/// The type of a field, argument or operation.
+priv fn type_of(n: graphql.Node) -> TypeRef {
+    for c in n.children {
+        if c.role == .Type { return type_ref(c) }
+    }
+    .Named { name: "", at: start(n) }
+}
+
+priv fn input_def(n: graphql.Node) -> InputDef {
+    let named = name_of(n)
+    InputDef { name: named.name.clone(), kind: type_of(n), has_default: n.children.any({ c => c.role == .DefaultValue }), at: named.at }
+}
+
+priv fn field_def(n: graphql.Node) -> FieldDef {
+    let named = name_of(n)
+    let args: Vec<InputDef> = []
+    for c in n.children { if c.role == .Arguments { args.push(input_def(c)) } }
+    FieldDef { name: named.name.clone(), args: move args, kind: type_of(n), at: named.at }
+}
+
+/// The kind of type that a node defines or extends, and whether it extends.
+priv fn type_kind(k: graphql.Kind) -> Option<(TypeKind, bool)> {
+    match k {
+        .ScalarTypeDefinition => .Some((.Scalar, false)),
+        .ObjectTypeDefinition => .Some((.Object, false)),
+        .InterfaceTypeDefinition => .Some((.Interface, false)),
+        .UnionTypeDefinition => .Some((.Union, false)),
+        .EnumTypeDefinition => .Some((.Enum, false)),
+        .InputObjectTypeDefinition => .Some((.Input, false)),
+        .ScalarTypeExtension => .Some((.Scalar, true)),
+        .ObjectTypeExtension => .Some((.Object, true)),
+        .InterfaceTypeExtension => .Some((.Interface, true)),
+        .UnionTypeExtension => .Some((.Union, true)),
+        .EnumTypeExtension => .Some((.Enum, true)),
+        .InputObjectTypeExtension => .Some((.Input, true)),
+        _ => .None,
+    }
+}
+
+priv fn kind_name(k: TypeKind) -> str {
+    match k {
+        .Scalar => "a scalar",
+        .Object => "an object type",
+        .Interface => "an interface",
+        .Union => "a union",
+        .Enum => "an enum",
+        .Input => "an input type",
+    }
+}
+
+/// Adds the parts of one definition or extension to its type.
+priv fn fill(mut t: TypeDef, n: graphql.Node) {
+    for c in n.children {
+        match c.role {
+            .Fields => if t.kind == .Input { t.inputs.push(input_def(c)) } else { t.fields.push(field_def(c)) }
+            .Values => t.values.push(name_of(c))
+            .Interfaces | .Types => t.links.push(name_of(c))
+            .Directives => if name_of(c).name == "oneOf" { t.one_of = true }
+            _ => {}
+        }
+    }
+}
+
+priv fn Reader.report(mut r: Reader, at: u64, message: str, suggestion: Option<str> = .None) {
+    r.findings.push(Finding { at, message: message.clone(), suggestion: suggestion.clone() })
+}
+
+priv fn Reader.add(mut r: Reader, move t: TypeDef) {
+    r.index.insert(t.name.clone(), r.types.len())
+    r.types.push(move t)
+}
+
+priv fn Reader.root(r: Reader, operation: str) -> Option<str> {
+    for root in r.roots { if root.operation == operation { return .Some(root.name.clone()) } }
+    .None
+}
+
+priv fn Reader.add_roots(mut r: Reader, n: graphql.Node) {
+    for c in n.children {
+        if c.role != .OperationTypes { continue }
+        if r.root(c.value).is_some() {
+            r.report(start(c), "the schema sets `${c.value}` twice")
+            continue
+        }
+        let kind = type_of(c)
+        if kind is .Named { name, at } { r.roots.push(Root { operation: c.value.clone(), name: name.clone(), at }) }
+    }
+}
+
+priv fn Reader.definition(mut r: Reader, n: graphql.Node) {
+    if n.kind == .OperationDefinition || n.kind == .FragmentDefinition {
+        r.report(start(n), "a schema file can't contain queries or fragments")
+        return
+    }
+    if n.kind == .SchemaDefinition {
+        if r.has_schema { r.report(start(n), "the file has more than one `schema`") }
+        r.has_schema = true
+        r.add_roots(n)
+        return
+    }
+    let .Some((kind, extends)) = type_kind(n.kind) else { return }
+    if extends { return }
+    let named = name_of(n)
+    if r.index.get_view(named.name) is .Some(i) {
+        // Some tools print GraphQL's own scalars as well.
+        if !(r.types[i].builtin && kind == .Scalar) { r.report(named.at, "type `${named.name}` is defined twice") }
+        return
+    }
+    let t = TypeDef { name: named.name.clone(), kind, at: named.at }
+    fill(mut t, n)
+    r.add(move t)
+}
+
+priv fn Reader.extension(mut r: Reader, n: graphql.Node) {
+    if n.kind == .SchemaExtension {
+        r.add_roots(n)
+        return
+    }
+    let .Some((kind, extends)) = type_kind(n.kind) else { return }
+    if !extends { return }
+    let named = name_of(n)
+    let found: Option<u64> = r.index.get_cloned(named.name)
+    let .Some(i) = found else {
+        r.unknown(named)
+        return
+    }
+    if r.types[i].kind != kind {
+        r.report(named.at, "`${named.name}` is ${kind_name(r.types[i].kind)}, so it can't be extended as ${kind_name(kind)}")
+        return
+    }
+    fill(mut r.types[i], n)
+}
+
+/// Without a `schema { .. }`, the roots are the types with these names.
+priv fn Reader.default_roots(mut r: Reader) {
+    if r.has_schema { return }
+    for (operation, name) in [("query", "Query"), ("mutation", "Mutation"), ("subscription", "Subscription")] {
+        if r.root(operation).is_some() { continue }
+        if r.index.get_view(name) is .Some(i) {
+            r.roots.push(Root { operation: operation.clone(), name: name.clone(), at: r.types[i].at })
+        }
+    }
+}
+
+priv fn Reader.unknown(mut r: Reader, named: Named) {
+    let names: Vec<str> = [t.name.clone() for t in r.types]
+    r.report(named.at, "there is no type `${named.name}`", nearest(named.name, names))
+}
+
+priv fn Reader.kind_of(r: Reader, name: str) -> Option<TypeKind> {
+    if r.index.get_view(name) is .Some(i) { .Some(r.types[i].kind) } else { .None }
+}
+
+priv fn named_ref(t: TypeRef) -> Named {
+    match t {
+        .Named { name, at } => Named { name: name.clone(), at },
+        .List(inner) | .NonNull(inner) => named_ref(inner),
+    }
+}
+
+/// Reports the second of two equal names.
+priv fn Reader.unique(mut r: Reader, names: [Named], what: str) {
+    let seen: Set<str> = []
+    for n in names {
+        if !seen.insert(n.name.clone()) { r.report(n.at, "$what `${n.name}` is defined twice") }
+    }
+}
+
+priv fn Reader.check_inputs(mut r: Reader, owner: str, inputs: [InputDef]) {
+    for i in inputs {
+        let named = named_ref(i.kind)
+        match r.kind_of(named.name) {
+            .None => r.unknown(named)
+            .Some(.Scalar) | .Some(.Enum) | .Some(.Input) => {}
+            .Some(k) => r.report(named.at, "`$owner.${i.name}` takes a value, but `${named.name}` is ${kind_name(k)}")
+        }
+    }
+}
+
+priv fn Reader.check_type(mut r: Reader, t: TypeDef) {
+    if t.builtin { return }
+    if t.name.starts_with("__") { r.report(t.at, "type names that start with `__` belong to GraphQL itself") }
+    match t.kind {
+        .Object | .Interface => {
+            if t.fields.is_empty() { r.report(t.at, "type `${t.name}` has no fields") }
+            r.unique([Named { name: f.name.clone(), at: f.at } for f in t.fields], "field")
+            for f in t.fields {
+                let named = named_ref(f.kind)
+                match r.kind_of(named.name) {
+                    .None => r.unknown(named)
+                    .Some(.Input) => r.report(named.at, "`${t.name}.${f.name}` returns a value, but `${named.name}` is an input type")
+                    _ => {}
+                }
+                r.unique([Named { name: a.name.clone(), at: a.at } for a in f.args], "argument")
+                r.check_inputs("${t.name}.${f.name}", f.args)
+            }
+            r.check_links(t, .Interface)
+        }
+        .Union => {
+            if t.links.is_empty() { r.report(t.at, "union `${t.name}` has no members") }
+            r.check_links(t, .Object)
+        }
+        .Enum => {
+            if t.values.is_empty() { r.report(t.at, "enum `${t.name}` has no values") }
+            r.unique(t.values, "enum value")
+        }
+        .Input => {
+            if t.inputs.is_empty() { r.report(t.at, "input type `${t.name}` has no fields") }
+            r.unique([Named { name: i.name.clone(), at: i.at } for i in t.inputs], "field")
+            r.check_inputs(t.name, t.inputs)
+        }
+        .Scalar => {}
+    }
+}
+
+priv fn Reader.check_links(mut r: Reader, t: TypeDef, wanted: TypeKind) {
+    for link in t.links {
+        match r.kind_of(link.name) {
+            .None => r.unknown(link)
+            .Some(k) => if k != wanted { r.report(link.at, "`${link.name}` is ${kind_name(k)}, but `${t.name}` needs ${kind_name(wanted)} here") }
+        }
+    }
+}
+
+priv fn Reader.check(mut r: Reader) {
+    let types = std.mem.take(mut r.types)
+    // The names stay in `r.index`; the checks read kinds through this copy.
+    r.types = [TypeDef { name: t.name.clone(), kind: t.kind, at: t.at, builtin: t.builtin } for t in types]
+    for t in types { r.check_type(t) }
+    let roots = r.roots.clone()
+    for root in roots {
+        let named = Named { name: root.name.clone(), at: root.at }
+        match r.kind_of(root.name) {
+            .None => r.unknown(named)
+            .Some(.Object) => {}
+            .Some(k) => r.report(root.at, "the ${root.operation} root must be an object type, but `${root.name}` is ${kind_name(k)}")
+        }
+    }
+    if r.root("query").is_none() { r.report(0, "the schema has no query type") }
+    r.types = move types
+}

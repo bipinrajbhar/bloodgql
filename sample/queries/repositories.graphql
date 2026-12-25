@@ -1,0 +1,22 @@
+# Several operations that share a fragment.
+query Search($where: Filter, $by: Pick, $near: [Float!], $limit: Int! = 10) {
+  search(where: $where, by: $by, near: $near, limit: $limit) { ...Repo }
+}
+
+query Details($owner: String!, $name: String!, $after: String = "\"#") {
+  repo: repository(owner: $owner, name: $name) {
+    ...Repo
+    createdAt
+    settings
+    topics
+    grid
+    pullRequests(after: $after) {
+      pageInfo { hasNextPage count }
+      nodes { state mergedAt body base { __typename id } }
+    }
+  }
+}
+
+mutation Star($input: StarInput!) { star(input: $input) { id stars } }
+
+fragment Repo on Repository { id name size score }

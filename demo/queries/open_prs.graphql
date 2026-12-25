@@ -1,0 +1,9 @@
+query OpenPrs($owner: String!, $repo: String!, $first: Int!) {
+  repository(owner: $owner, name: $repo) {
+    nameWithOwner
+    pullRequests(states: OPEN, first: $first, orderBy: { field: CREATED_AT, direction: DESC }) {
+      totalCount
+      nodes { number title url isDraft createdAt }
+    }
+  }
+}

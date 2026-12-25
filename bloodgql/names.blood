@@ -1,0 +1,69 @@
+/// GraphQL names as Blood names.
+namespace bloodgql
+
+const KEYWORDS: [str; 71] = [
+    "all", "as", "assert", "break", "buf", "bundle", "catch", "const", "continue", "copy", "default", "defer", "dyn",
+    "else", "ensures", "enum", "errdefer", "extern", "fail", "fails", "false", "fn", "for", "fork", "from", "if", "impl",
+    "in", "is", "layer", "let", "linear", "loop", "match", "move", "mut", "namespace", "needs", "priv", "prop", "provide",
+    "pub", "quote", "race", "race_ok", "recur", "region", "requires", "return", "scope", "self", "service", "shareable",
+    "simd", "struct", "test", "trait", "true", "try", "type", "view", "where", "while", "with_timeout",
+    // Names of Blood's own types, and of its library.
+    "std", "str", "bool", "i32", "f64", "u64", "u8",
+]
+
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The words of a name in lower case: `pullRequests`, `HTTPServer` and `IN_PROGRESS` have two each.
+priv fn words(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ends = c == '_'
+        if i > 0 && is_upper(c) {
+            let before = name.byte(i - 1)
+            let next_is_lower = i + 1 < name.len() && name.byte(i + 1) >= 'a' && name.byte(i + 1) <= 'z'
+            ends = !is_upper(before) || next_is_lower
+        }
+        if ends && !word.is_empty() { out.push(std.mem.take(mut word)) }
+        if c != '_' { word.push(name[i..i + 1].lower()) }
+    }
+    if !word.is_empty() { out.push(move word) }
+    out
+}
+
+/// `pullRequests` as `pull_requests`.
+priv fn snake(name: str) -> str {
+    let text = std.text.join(words(name), "_")
+    if text.is_empty() || is_digit(text.byte(0)) { "x$text" } else { text }
+}
+
+/// `IN_PROGRESS` as `InProgress`.
+priv fn camel(name: str) -> str {
+    let out: str = ""
+    for w in words(name) {
+        out.push(w[0..1].upper())
+        out.push(w[1..])
+    }
+    if out.is_empty() || is_digit(out.byte(0)) { "X$out" } else { out }
+}
+
+/// A field's name as it's written in code. A keyword needs `r#` before it.
+priv fn escaped(name: str) -> str {
+    for k in KEYWORDS { if k == name { return "r#$name" } }
+    name.clone()
+}
+
+/// `name`, or `name2` and so on if it's taken. It's taken from then on.
+priv fn free_name(mut taken: Set<str>, name: str) -> str {
+    let out = name.clone()
+    let n: u64 = 2
+    while taken.contains(out) {
+        out = "$name$n"
+        n += 1
+    }
+    let _ = taken.insert(out.clone())
+    out
+}

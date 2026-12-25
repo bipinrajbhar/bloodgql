@@ -1,0 +1,55 @@
+namespace open_prs
+
+/// What the program printed, its exit status, and the requests it made.
+priv struct Shown { status: u8, out: str, err: str, requests: Vec<http.ClientRequest> }
+
+priv fn shown(arg: str) -> Shown needs { http.Client, http.ClientStubCtrl, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let status = run([arg.clone()])?
+    Shown { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()?, requests: http.ClientStubCtrl.requests() }
+}
+
+const TWO: str = r#"{"repository":{"nameWithOwner":"o/r","pullRequests":{"totalCount":3,"nodes":[{"number":7,"title":"Fix\u001b[31m it","url":"https://github.com/o/r/pull/7","isDraft":true,"createdAt":"2026-12-01T10:00:00Z"},null,{"number":5,"title":"Add é","url":"https://github.com/o/r/pull/5","isDraft":false,"createdAt":"2026-11-01T10:00:00Z"}]}}}"#
+
+test "demo: lists pull requests" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Fixed(std.sys.EnvMap.from([("GITHUB_TOKEN", "s3cret")])?) } {
+        http.ClientStubCtrl.on_post("/graphql", 200, "{\"data\":$TWO}")
+        let s = shown("o/r")?
+        assert s.status == 0
+        assert s.err == ""
+        assert s.out == "o/r: 3 open\n\n#7 Fix [31m it (draft)\n  2026-12-01T10:00:00Z  https://github.com/o/r/pull/7\n\n#5 Add é\n  2026-11-01T10:00:00Z  https://github.com/o/r/pull/5\n\nand 1 more\n"
+        assert s.requests.len() == 1
+        assert s.requests[0].url == "https://api.github.com/graphql"
+        assert s.requests[0].headers.get("Authorization") == .Some("Bearer s3cret")
+    }
+}
+
+test "demo: shows what came with an error" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Fixed(std.sys.EnvMap.from([("GITHUB_TOKEN", "s3cret")])?) } {
+        http.ClientStubCtrl.on_post("/graphql", 200, "{\"data\":$TWO,\"errors\":[{\"message\":\"some are hidden\"}]}")
+        let s = shown("o/r")?
+        assert s.status == 1
+        assert s.err == "error: some are hidden\n"
+        assert s.out.contains("#7 ")
+    }
+}
+
+test "demo: a refused token is reported and not shown" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Fixed(std.sys.EnvMap.from([("GITHUB_TOKEN", "s3cret")])?) } {
+        http.ClientStubCtrl.on_post("/graphql", 401, "{\"message\":\"Bad credentials\"}")
+        let s = shown("o/r")?
+        assert s.status == 1
+        assert s.err.contains("status 401")
+        assert s.err.contains("Bad credentials")
+        assert !s.err.contains("s3cret")
+    }
+}
+
+test "demo: nothing is sent without a token or a repository" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Empty } {
+        assert shown("o/r")?.status == 1
+        for arg in ["", "o", "/r", "o/", "o/r/x"] { assert shown(arg)?.status == 2 }
+        let s = shown("o/r")?
+        assert s.err.contains("GITHUB_TOKEN")
+        assert s.requests.is_empty()
+    }
+}

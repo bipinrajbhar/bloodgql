@@ -1,0 +1,72 @@
+/// The `bloodgql` command.
+namespace bloodgql.cli
+
+const USAGE: str = """
+    usage: bloodgql <command>
+
+      generate   write Blood code for queries/*.graphql to gen/
+      check      report mistakes and out-of-date files, and write nothing
+
+    Run it in the folder with schema.graphql. bloodgql.json is optional:
+      {"namespace": "app.gen", "scalars": {"DateTime": "str"}}
+
+    """
+
+/// Runs a command in the folder `dir` and gives the exit status: 0 if all is well, 1 for mistakes
+/// or files that are out of date, 2 for a command that doesn't exist.
+pub fn run(dir: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln(USAGE.trim_end())
+        return 2
+    }
+    match args[0] {
+        "generate" => generate(dir)?
+        "check" => check(dir)?
+        "help" | "--help" | "-h" => {
+            std.sys.Stdio.write_out(USAGE)?
+            0
+        }
+        other => {
+            std.sys.Stdio.eprintln("error: there is no command `$other`\n\n${USAGE.trim_end()}")
+            2
+        }
+    }
+}
+
+priv fn generate(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let made = try {
+        let p = plan(dir)?
+        apply(dir, p)?
+        p
+    } catch {
+        Refused { text } => {
+            std.sys.Stdio.eprintln("$text\nNo files were changed.")
+            return 1
+        }
+    }
+    if made.changed.is_empty() && made.stale.is_empty() { std.sys.Stdio.write_out("gen/ is up to date.\n")? }
+    for c in made.changed { std.sys.Stdio.write_out("wrote ${c.path}\n")? }
+    for c in made.stale { std.sys.Stdio.write_out("removed ${c.path}\n")? }
+    0
+}
+
+priv fn check(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let found = try { plan(dir)? } catch {
+        Refused { text } => {
+            std.sys.Stdio.eprintln(text.trim_end())
+            return 1
+        }
+    }
+    if found.changed.is_empty() && found.stale.is_empty() {
+        std.sys.Stdio.write_out("gen/ is up to date.\n")?
+        return 0
+    }
+    for c in found.changed { std.sys.Stdio.eprintln(if c.before.is_none() { "error: ${c.path} is missing" } else { "error: ${c.path} is out of date" }) }
+    for c in found.stale { std.sys.Stdio.eprintln("error: ${c.path} has no query file any more") }
+    std.sys.Stdio.eprintln("  run `bloodgql generate`")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    run("", std.os.args())?
+}

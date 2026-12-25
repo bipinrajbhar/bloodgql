@@ -1,0 +1,38 @@
+namespace bloodgql.client
+
+test "a token comes from the environment, and errors never show it" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GOOD", "abc"), ("BAD", "s3cret\nX: y"), ("EMPTY", "")])?) } {
+        assert Endpoint.new("https://a.test").with_token_from("GOOD")?.headers.get("Authorization") == .Some("Bearer abc")
+        for name in ["EMPTY", "MISSING"] {
+            assert (try Endpoint.new("https://a.test").with_token_from(name)) is .Err(.NoToken { .. })
+        }
+        let .Err(bad) = try Endpoint.new("https://a.test").with_token_from("BAD") else { assert false; return }
+        assert bad == .BadHeader { name: "Authorization" }
+        assert !"$bad".contains("s3cret")
+    }
+}
+
+test "a header of your own replaces the usual one" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/", 200, "{\"data\":5}")
+        let to = Endpoint.new("https://a.test/").with_header("User-Agent", "mine")?
+        assert send<Vec<u64>, u64>(to, "Q", "query Q { x }", []) is .Ok(5)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].headers.get_all("User-Agent") == ["mine"]
+    }
+}
+
+test "plain http is refused unless the program allows it" {
+    provide { http.Client.Host } {
+        let .Err(e) = send<Vec<u64>, u64>(Endpoint.new("http://127.0.0.1:1/"), "Q", "query Q { x }", []) else { assert false; return }
+        assert e is .Network { .. }
+    }
+}
+
+test "an error's text is one short line" {
+    assert one_line("a\nb\x1b[31m") == "a b [31m"
+    let long: str = ""
+    for _ in 0..300 { long.push("é") }
+    assert one_line(long).len() == 403
+}

@@ -1,0 +1,53 @@
+/// Settings from the optional `bloodgql.json`.
+namespace bloodgql
+
+/// `{"namespace": "app.api", "scalars": {"DateTime": "str"}}`. Both parts may be left out.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Config {
+    /// The namespace of the generated code.
+    @std.Json(rename: "namespace") pub root: Option<str> = .None,
+    /// The Blood type for each custom scalar. The others are `std.json.Value`.
+    @std.Json(default: true) pub scalars: Map<str, str>,
+}
+
+pub fn Config.empty() -> Config { Config { scalars: [] } }
+
+pub fn read_config(schema: Schema, file: str, text: str) -> Result<Config, Vec<Problem>> {
+    let config = match move try std.json.decode<Config>(text) {
+        .Ok(c) => move c,
+        .Err(e) => { return .Err(located(file, text, [Finding { at: e.offset(), message: e.format() }])) }
+    }
+    let findings: Vec<Finding> = []
+    if config.root is .Some(name) {
+        let bad = !is_path(name)
+        for part in name.split(".") { if escaped(part) != part { bad = true } }
+        if bad { findings.push(Finding { at: place(text, name), message: "`$name` can't be a namespace" }) }
+    }
+    config.scalars.for_each { name, kind =>
+        let at = place(text, name)
+        let custom = false
+        if schema.find(name) is .Some(t) { custom = t.kind == .Scalar && !t.builtin }
+        if !custom {
+            let names: Vec<str> = [t.name.clone() for t in schema.types if t.kind == .Scalar && !t.builtin]
+            findings.push(Finding { at, message: "the schema has no custom scalar `$name`", suggestion: nearest(name, names) })
+        }
+        if !is_path(kind) { findings.push(Finding { at, message: "`$kind` can't be the type of `$name`" }) }
+    }
+    if findings.is_empty() { .Ok(move config) } else { .Err(located(file, text, move findings)) }
+}
+
+/// Where a JSON string stands in the text.
+priv fn place(text: str, value: str) -> u64 { text.find("\"$value\"") ?? 0 }
+
+/// Whether this is names with dots between them. It goes into the code as it is, so nothing else may.
+priv fn is_path(text: str) -> bool {
+    for part in text.split(".") {
+        if part.is_empty() || is_digit(part.byte(0)) { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !(is_upper(c) || is_digit(c) || c == '_' || (c >= 'a' && c <= 'z')) { return false }
+        }
+    }
+    true
+}

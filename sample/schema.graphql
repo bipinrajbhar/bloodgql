@@ -1,0 +1,36 @@
+type Query {
+  repository(owner: String!, name: String!): Repository
+  search(where: Filter, by: Pick, near: [Float!], limit: Int! = 20): [Repository!]!
+  odd: Odd!
+}
+type Mutation { star(input: StarInput!): Repository }
+type Repository {
+  id: ID!
+  name: String!
+  stars: Int!
+  score: Float
+  size: Long!
+  createdAt: DateTime!
+  settings: JSON
+  topics: [String]
+  grid: [[Int!]!]
+  pullRequests(states: [PullRequestState!], first: Int, after: String): PullRequestConnection!
+}
+type PullRequestConnection { nodes: [PullRequest], pageInfo: PageInfo! }
+type PageInfo { hasNextPage: Boolean!, count: Int! }
+type PullRequest { number: Int!, title: String!, body: String, state: PullRequestState!, mergedAt: DateTime, base: Repository }
+"Names that are awkward in Blood."
+type Odd {
+  type: String, match: Int, self: Boolean, str: String, std: String, option: Odd, vec: Odd, string: Odd, data: Odd
+  _id: ID, HTMLUrl: String, x509Cert: String, _9: Int, fooBar: Int, foo_bar: Int
+}
+enum PullRequestState { OPEN CLOSED MERGED IN_REVIEW UNKNOWN string }
+input Filter { owner: String, state: PullRequestState, states: [PullRequestState!], not: Filter, and: [Filter!], limit: Int! = 5, type: users_order }
+input users_order { createdAt: Sort!, then: Filter }
+input Pick @oneOf { id: ID, name: String }
+input StarInput { repositoryId: ID!, clientMutationId: String }
+input NeverUsed { a: Int }
+enum Sort { asc desc }
+scalar DateTime
+scalar Long
+scalar JSON

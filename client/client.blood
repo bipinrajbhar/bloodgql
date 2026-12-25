@@ -1,0 +1,150 @@
+/// Sends a GraphQL operation over HTTP, and tells apart the ways in which that can fail.
+namespace bloodgql.client
+
+/// Where to send operations, and the headers to send with them. It can hold a token, so it can't be
+/// printed and its headers can't be read.
+pub struct Endpoint {
+    pub url: str,
+    priv headers: http.ClientHeaders,
+}
+
+/// A header that can't be sent. It has the header's name and never its value.
+@derive(std.Eq, std.Show)
+pub enum HeaderError {
+    /// The environment variable `name` isn't set, or is empty.
+    NoToken { name: str },
+    /// The header `name` has characters that HTTP doesn't allow.
+    BadHeader { name: str },
+}
+
+pub fn Endpoint.new(url: str) -> Endpoint { Endpoint { url: url.clone(), headers: http.ClientHeaders.new() } }
+
+/// Adds a header, or replaces the one with this name.
+pub fn Endpoint.with_header(move to: Endpoint, name: str, value: str) -> Endpoint fails { HeaderError } {
+    // The reason that `http` gives has a byte of the value in it.
+    try { to.headers.set(name, value)? } catch { _ => fail HeaderError.BadHeader { name: name.clone() } }
+    move to
+}
+
+/// Sends the token in the environment variable `name` with each request.
+pub fn Endpoint.with_token_from(move to: Endpoint, name: str) -> Endpoint needs { std.sys.Env } fails { HeaderError } {
+    let .Some(token) = std.sys.Env.var_non_empty(name) else { fail HeaderError.NoToken { name: name.clone() } }
+    to.with_header("Authorization", "Bearer $token")?
+}
+
+/// Why an operation has no result, or only a part of one.
+pub enum Error<T> {
+    /// No whole answer came: no connection, a timeout, a wrong address, or an answer that broke off.
+    Network { detail: str },
+    /// The server answered with a status other than 2xx. `body` is what it said.
+    Status { status: u16, body: str },
+    /// The answer isn't JSON, isn't a GraphQL answer, or doesn't fit the schema.
+    InvalidJson { detail: str },
+    /// The server reported errors. `data` is what it sent with them, if anything. If that didn't fit
+    /// the schema, `data` is `.None` and `unreadable` says why.
+    Graphql { errors: Vec<GraphqlError>, data: Option<T>, unreadable: Option<str> },
+}
+
+/// One error from the server.
+@derive(std.Json)
+pub struct GraphqlError {
+    pub message: str,
+    /// Where in the result it happened: names of fields, and numbers of list items.
+    pub path: Option<Vec<std.json.Value>> = .None,
+    pub locations: Option<Vec<Location>> = .None,
+    /// Whatever else the server adds, such as a code.
+    pub extensions: Option<std.json.Value> = .None,
+}
+
+/// A place in the text of the operation.
+@derive(std.Json, std.Eq, Copy)
+pub struct Location { pub line: u32, pub column: u32 }
+
+/// The error in one line, for people to read.
+pub fn Error.describe<T>(e: Error<T>) -> str {
+    match e {
+        .Network { detail } => "the request failed: $detail",
+        .Status { status, body } => {
+            let said = one_line(body)
+            if said.is_empty() { "the server answered with status $status" } else { "the server answered with status $status: $said" }
+        }
+        .InvalidJson { detail } => "the answer can't be read: $detail",
+        .Graphql { errors, .. } => std.text.join([one_line(x.message) for x in errors], "; "),
+    }
+}
+
+/// The start of a text that someone else wrote, safe to print in a terminal: line breaks and other
+/// control characters become spaces.
+pub fn one_line(text: str) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == 200 {
+            out.push("...")
+            break
+        }
+        if c < ' ' || c == '\x7f' { out.push(" ") } else { out.push_char(c) }
+        n += 1
+    }
+    out.trim().clone()
+}
+
+@derive(std.Json)
+priv struct Body<V> {
+    query: str,
+    @std.Json(rename: "operationName") operation_name: str,
+    variables: V,
+}
+
+/// An answer, with its data still as text. So errors aren't lost when the data can't be read.
+@derive(std.Json)
+priv struct Answer {
+    @std.Json(raw: true, omit_empty: true) data: str,
+    errors: Option<Vec<GraphqlError>>,
+}
+
+/// Sends one operation. The generated functions call this. It does not retry.
+pub fn send<V: std.Json, T: std.Json>(to: Endpoint, name: str, query: str, move variables: V) -> Result<T, Error<T>> needs { http.Client } {
+    let body = Body { query: query.clone(), operation_name: name.clone(), variables: move variables }
+    let made = try {
+        http.ClientRequest.post(to.url).with_json(body)
+            .with_header("Accept", "application/graphql-response+json, application/json;q=0.9")?
+            .with_header("User-Agent", "bloodgql")?
+    }
+    let request = match move made {
+        .Ok(r) => move r,
+        .Err(_) => return .Err(.Network { detail: "the request can't be made" }),
+    }
+    for h in to.headers.entries() { request.headers.set(h.name, to.headers.get(h.name) ?? "") ?? () }
+    let answer = match move try http.Client.execute(request) {
+        .Ok(a) => move a,
+        .Err(e) => return .Err(.Network { detail: e.describe() }),
+    }
+    if answer.status < 200 || answer.status > 299 {
+        return .Err(.Status { status: answer.status, body: std.text.from_utf8_lossy(answer.bytes()) })
+    }
+    read<T>(answer.bytes())
+}
+
+/// Reads the answer of a server that took the request.
+priv fn read<T: std.Json>(bytes: [u8]) -> Result<T, Error<T>> {
+    let answer = try { std.json.decode_bytes<Answer>(bytes)? } catch {
+        e => return .Err(.InvalidJson { detail: e.format_in(bytes) })
+    }
+    let data: Option<T> = .None
+    let unreadable: Option<str> = .None
+    if !answer.data.is_empty() && answer.data != "null" {
+        match move try std.json.decode<T>(answer.data) {
+            .Ok(d) => { data = .Some(move d) }
+            .Err(e) => { unreadable = .Some("in data, ${e.format()}") }
+        }
+    }
+    if answer.errors is .Some(errors) && !errors.is_empty() {
+        return .Err(.Graphql { errors: errors.clone(), data: move data, unreadable: move unreadable })
+    }
+    if unreadable is .Some(detail) { return .Err(.InvalidJson { detail: detail.clone() }) }
+    match move data {
+        .Some(d) => .Ok(move d),
+        .None => return .Err(.InvalidJson { detail: "it has neither data nor errors" }),
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "bloodgql.cli"
+    version: "0.1.0"
+    entry: "bloodgql.cli.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [Dep { name: "bloodgql", caps: [] }]
+}

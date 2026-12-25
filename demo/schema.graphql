@@ -1,0 +1,46 @@
+# The part of GitHub's public schema that this program uses. The whole one works too:
+# https://docs.github.com/en/graphql/overview/public-schema
+
+type Query {
+  repository(followRenames: Boolean = true, name: String!, owner: String!): Repository
+}
+
+type Repository {
+  nameWithOwner: String!
+  pullRequests(
+    after: String
+    baseRefName: String
+    before: String
+    first: Int
+    headRefName: String
+    labels: [String!]
+    last: Int
+    orderBy: IssueOrder
+    states: [PullRequestState!]
+  ): PullRequestConnection!
+}
+
+type PullRequestConnection {
+  nodes: [PullRequest]
+  totalCount: Int!
+}
+
+type PullRequest {
+  createdAt: DateTime!
+  isDraft: Boolean!
+  number: Int!
+  title: String!
+  url: URI!
+}
+
+input IssueOrder {
+  direction: OrderDirection!
+  field: IssueOrderField!
+}
+
+enum IssueOrderField { COMMENTS CREATED_AT UPDATED_AT }
+enum OrderDirection { ASC DESC }
+enum PullRequestState { CLOSED MERGED OPEN }
+
+scalar DateTime
+scalar URI

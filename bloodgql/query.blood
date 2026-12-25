@@ -1,0 +1,478 @@
+/// Queries and mutations, checked against a schema.
+namespace bloodgql
+
+pub struct Variable {
+    pub name: str,
+    pub kind: TypeRef,
+    pub has_default: bool,
+    /// Whether that default is `null`.
+    pub default_null: bool,
+    pub at: u64,
+    /// Whether its type can be sent. If not, that is the only mistake to report.
+    priv usable: bool = true,
+}
+
+/// One field of an answer. Fragments are already merged in.
+pub struct Selected {
+    /// The field's name in the JSON: its alias, or else its own name.
+    pub key: str,
+    pub name: str,
+    pub kind: TypeRef,
+    /// What was selected inside it. Empty for scalars and enums.
+    pub items: Vec<Selected>,
+    pub at: u64,
+    /// The arguments in a form that two equal lists share.
+    priv args: str,
+}
+
+pub struct Operation {
+    pub name: str,
+    pub is_mutation: bool,
+    /// The type that the selection starts from.
+    pub root: str,
+    pub variables: Vec<Variable>,
+    pub items: Vec<Selected>,
+    pub at: u64,
+    /// What to send: the operation as written, and the fragments that it uses.
+    pub text: str,
+}
+
+/// Reads the queries and mutations of one file, which must hold every fragment that they use.
+/// A file with mistakes gives all of them, in the order of the file.
+pub fn read_queries(schema: Schema, file: str, text: str) -> Result<Vec<Operation>, Vec<Problem>> {
+    let tree = match move graphql.parse_with(text, graphql.Options { source: file.clone() }) {
+        .Ok(t) => move t,
+        .Err(e) => {
+            return .Err([Problem { file: file.clone(), line: e.position.line, column: e.position.column, message: e.message.clone() }])
+        }
+    }
+    let c = Checker {}
+    c.names(tree.root)
+    let out: Vec<Operation> = []
+    let reached: Set<str> = []
+    for def in tree.root.children {
+        if def.kind != .OperationDefinition { continue }
+        let used: Set<str> = []
+        let op = c.operation(schema, tree.root, def, mut used)
+        op.text = tree.original(def) ?? ""
+        for other in tree.root.children {
+            let name = name_of(other).name.clone()
+            if other.kind != .FragmentDefinition || !used.contains(name) { continue }
+            op.text.push("\n")
+            op.text.push(tree.original(other) ?? "")
+            let _ = reached.insert(move name)
+        }
+        out.push(move op)
+    }
+    if out.is_empty() && c.findings.is_empty() { c.report(0, "the file has no query or mutation") }
+    else {
+        for def in tree.root.children {
+            if def.kind != .FragmentDefinition { continue }
+            let named = name_of(def)
+            if !reached.contains(named.name) { c.report(named.at, "fragment `${named.name}` is never used") }
+        }
+    }
+    if !c.findings.is_empty() { return .Err(located(file, text, move c.findings)) }
+    .Ok(move out)
+}
+
+priv struct Checker {
+    findings: Vec<Finding> = [],
+    /// Where each fragment is among the file's definitions.
+    fragments: Map<str, u64> = [],
+    fragment_names: Vec<str> = [],
+    /// The operation being checked, for messages.
+    current: str = "",
+    variables: Vec<Variable> = [],
+    /// The fragments that the current selection is inside of.
+    inside: Vec<str> = [],
+}
+
+priv fn Checker.report(mut c: Checker, at: u64, message: str, suggestion: Option<str> = .None) {
+    c.findings.push(Finding { at, message: message.clone(), suggestion: suggestion.clone() })
+}
+
+priv fn Checker.unknown_type(mut c: Checker, s: Schema, named: Named) {
+    let names: Vec<str> = [t.name.clone() for t in s.types]
+    c.report(named.at, "there is no type `${named.name}`", nearest(named.name, names))
+}
+
+/// Finds the fragments, and refuses names used twice and definitions that aren't queries.
+priv fn Checker.names(mut c: Checker, doc: graphql.Node) {
+    let operations: Set<str> = []
+    for i in 0..doc.children.len() {
+        let kind = doc.children[i].kind
+        let named = name_of(doc.children[i])
+        if kind == .OperationDefinition {
+            if named.name.is_empty() { c.report(named.at, "give this ${doc.children[i].value} a name, which its function will have") }
+            else if !operations.insert(named.name.clone()) { c.report(named.at, "operation `${named.name}` is defined twice") }
+        } else if kind == .FragmentDefinition {
+            if c.fragments.contains(named.name) { c.report(named.at, "fragment `${named.name}` is defined twice") }
+            else {
+                c.fragments.insert(named.name.clone(), i)
+                c.fragment_names.push(named.name.clone())
+            }
+        } else { c.report(start(doc.children[i]), "a query file can't define types") }
+    }
+}
+
+/// Collects the variables and fragments that a node mentions, also through its fragments. This
+/// looks at names only, so a mistake elsewhere doesn't make them seem unused.
+priv fn Checker.mentions(c: Checker, doc: graphql.Node, n: graphql.Node, mut variables: Set<str>, mut fragments: Set<str>) {
+    if n.kind == .Variable {
+        let _ = variables.insert(name_of(n).name.clone())
+        return
+    }
+    if n.kind == .FragmentSpread {
+        let name = name_of(n).name
+        if fragments.insert(name.clone()) && c.fragments.get_view(name) is .Some(i) {
+            c.mentions(doc, doc.children[i], mut variables, mut fragments)
+        }
+    }
+    for child in n.children { c.mentions(doc, child, mut variables, mut fragments) }
+}
+
+priv fn Checker.directives(mut c: Checker, n: graphql.Node) {
+    for d in n.children {
+        if d.role == .Directives { c.report(start(d), "`@${name_of(d).name}` is not supported yet") }
+    }
+}
+
+priv fn Checker.operation(mut c: Checker, s: Schema, doc: graphql.Node, n: graphql.Node, mut reached: Set<str>) -> Operation {
+    let named = name_of(n)
+    c.current = named.name.clone()
+    c.variables = []
+    c.inside = []
+    c.directives(n)
+    let root: Option<str> = if n.value == "query" { .Some(s.query.clone()) } else if n.value == "mutation" { s.mutation.clone() } else { .None }
+    let items: Vec<Selected> = []
+    let used: Set<str> = []
+    for child in n.children {
+        if child.role == .VariableDefinitions { c.declare(s, child) }
+    }
+    for child in n.children {
+        if child.role != .SelectionSet { continue }
+        c.mentions(doc, child, mut used, mut reached)
+        if root is .Some(owner) { c.selection(s, doc, child, owner, mut items) }
+    }
+    if n.value == "subscription" { c.report(start(n), "subscriptions are not supported yet") }
+    else if root.is_none() { c.report(start(n), "the schema has no ${n.value} type") }
+    let declared = c.variables.clone()
+    for v in declared {
+        if !used.contains(v.name) { c.report(v.at, "`$$${v.name}` is never used") }
+    }
+    Operation { name: named.name.clone(), is_mutation: n.value == "mutation", root: root ?? "", variables: std.mem.take(mut c.variables), items: move items, at: named.at, text: "" }
+}
+
+/// Reads one variable of an operation.
+priv fn Checker.declare(mut c: Checker, s: Schema, n: graphql.Node) {
+    c.directives(n)
+    let name: str = ""
+    for child in n.children { if child.role == .Variable { name = name_of(child).name } }
+    let v = Variable { name: name.clone(), kind: type_of(n), has_default: false, default_null: false, at: start(n) }
+    if c.variables.any({ other => other.name == v.name }) {
+        c.report(v.at, "`$$${v.name}` is declared twice")
+        return
+    }
+    let named = named_ref(v.kind)
+    if s.find(named.name) is .Some(t) {
+        v.usable = t.kind is .Scalar | .Enum | .Input
+        if !v.usable { c.report(named.at, "`$$${v.name}` must hold a value to send, but `${t.name}` is ${kind_name(t.kind)}") }
+    } else {
+        v.usable = false
+        c.unknown_type(s, named)
+    }
+    for child in n.children {
+        if child.role != .DefaultValue { continue }
+        v.has_default = true
+        v.default_null = child.kind == .NullValue
+        if v.usable { c.value(s, child, v.kind, "$$${v.name}", false) }
+    }
+    c.variables.push(move v)
+}
+
+/// Checks what is selected from the type `owner`, and merges it into `out`.
+priv fn Checker.selection(mut c: Checker, s: Schema, doc: graphql.Node, set: graphql.Node, owner: str, mut out: Vec<Selected>) {
+    if set.children.is_empty() { c.report(start(set), "nothing is selected here") }
+    for n in set.children {
+        c.directives(n)
+        match n.kind {
+            .Field => c.field(s, doc, n, owner, mut out)
+            .FragmentSpread => c.spread(s, doc, n, owner, mut out)
+            _ => c.report(start(n), "inline fragments are not supported yet")
+        }
+    }
+}
+
+priv fn Checker.spread(mut c: Checker, s: Schema, doc: graphql.Node, n: graphql.Node, owner: str, mut out: Vec<Selected>) {
+    let named = name_of(n)
+    let found: Option<u64> = c.fragments.get_cloned(named.name)
+    let .Some(i) = found else {
+        c.report(named.at, "there is no fragment `${named.name}` in this file", nearest(named.name, c.fragment_names))
+        return
+    }
+    if c.inside.contains(named.name) {
+        c.report(named.at, "fragment `${named.name}` includes itself")
+        return
+    }
+    let fragment = doc.children[i].clone()
+    c.directives(fragment)
+    for child in fragment.children {
+        if child.role != .TypeCondition { continue }
+        let on = name_of(child)
+        let .Some(t) = s.find(on.name) else {
+            c.unknown_type(s, on)
+            return
+        }
+        if t.kind is .Interface | .Union {
+            c.report(on.at, "fragment `${named.name}` is on ${kind_name(t.kind)} (`${on.name}`), which is not supported yet")
+            return
+        }
+        if t.kind != .Object {
+            c.report(on.at, "fragment `${named.name}` must be on an object type, but `${on.name}` is ${kind_name(t.kind)}")
+            return
+        }
+        if on.name != owner {
+            c.report(named.at, "fragment `${named.name}` is for `${on.name}`, but this is `$owner`")
+            return
+        }
+    }
+    c.inside.push(named.name.clone())
+    for child in fragment.children {
+        if child.role == .SelectionSet { c.selection(s, doc, child, owner, mut out) }
+    }
+    c.inside.truncate(c.inside.len() - 1)
+}
+
+priv fn Checker.field(mut c: Checker, s: Schema, doc: graphql.Node, n: graphql.Node, owner: str, mut out: Vec<Selected>) {
+    let named = name_of(n)
+    let key = named.name.clone()
+    for child in n.children { if child.role == .Alias { key = child.value.clone() } }
+    let .Some(t) = s.find(owner) else { return }
+    let kind: TypeRef = .NonNull(.Named { name: "String", at: 0 })
+    if named.name == "__typename" { c.arguments(s, n, named, owner, []) }
+    else if t.field(named.name) is .Some(f) {
+        c.arguments(s, n, named, owner, f.args)
+        kind = f.kind.clone()
+    } else {
+        if named.name.starts_with("__") { c.report(named.at, "`${named.name}` is not supported yet") }
+        else {
+            let names: Vec<str> = [f.name.clone() for f in t.fields]
+            c.report(named.at, "$owner has no field `${named.name}`", nearest(named.name, names))
+        }
+        return
+    }
+    let args = canonical_args(n)
+    let place = out.len()
+    if out.find_index({ o => o.key == key }) is .Some(i) {
+        if out[i].name != named.name || out[i].args != args {
+            c.report(start(n), "`$key` is selected twice with different fields or arguments; give one of them another alias")
+            return
+        }
+        place = i
+    } else {
+        out.push(Selected { key: move key, name: named.name.clone(), kind: kind.clone(), items: [], at: named.at, args: move args })
+    }
+    let base = kind.base()
+    let .Some(inner) = s.find(base) else { return }
+    let has_selection = n.children.any({ child => child.role == .SelectionSet })
+    match inner.kind {
+        .Interface | .Union => c.report(named.at, "`$owner.${named.name}` returns ${kind_name(inner.kind)} (`$base`), which is not supported yet")
+        .Object => {
+            if !has_selection { c.report(named.at, "`$owner.${named.name}` returns `$base`, so say which of its fields you want") }
+            for child in n.children {
+                if child.role == .SelectionSet { c.selection(s, doc, child, base, mut out[place].items) }
+            }
+        }
+        _ => if has_selection { c.report(named.at, "`$owner.${named.name}` returns `$base`, which has no fields to select") }
+    }
+}
+
+priv fn Checker.arguments(mut c: Checker, s: Schema, n: graphql.Node, field: Named, owner: str, wanted: [InputDef]) {
+    let label = "$owner.${field.name}"
+    let given: Set<str> = []
+    for a in n.children {
+        if a.role != .Arguments { continue }
+        let named = name_of(a)
+        if !given.insert(named.name.clone()) {
+            c.report(named.at, "argument `${named.name}` is given twice")
+            continue
+        }
+        let found = false
+        for w in wanted {
+            if w.name != named.name { continue }
+            found = true
+            for child in a.children {
+                if child.role == .Value { c.value(s, child, w.kind, "$label.${w.name}", w.has_default) }
+            }
+        }
+        if !found {
+            let names: Vec<str> = [w.name.clone() for w in wanted]
+            c.report(named.at, "`$label` has no argument `${named.name}`", nearest(named.name, names))
+        }
+    }
+    for w in wanted {
+        if w.is_required() && !given.contains(w.name) { c.report(field.at, "`$label` needs the argument `${w.name}`") }
+    }
+}
+
+/// How a message names a value.
+priv fn describe(n: graphql.Node) -> str {
+    match n.kind {
+        .IntValue => "the whole number ${n.value}",
+        .FloatValue => "the number ${n.value}",
+        .StringValue => "a string",
+        .BooleanValue => "`${n.value}`",
+        .NullValue => "`null`",
+        .EnumValue => "the name `${n.value}`",
+        .ListValue => "a list",
+        .ObjectValue => "an object",
+        _ => "a variable",
+    }
+}
+
+priv fn fits_int(text: str) -> bool {
+    let n = std.num.parse_i64(text) ?? std.i64.MAX
+    n >= -2_147_483_648 && n <= 2_147_483_647
+}
+
+/// Checks a value for a place of type `want`. `label` names the place, and `has_default` says
+/// whether the schema fills it in when it's left out.
+priv fn Checker.value(mut c: Checker, s: Schema, n: graphql.Node, want: TypeRef, label: str, has_default: bool) {
+    if n.kind == .Variable {
+        c.variable(n, want, label, has_default)
+        return
+    }
+    match want {
+        .NonNull(inner) => {
+            if n.kind == .NullValue { c.report(start(n), "`$label` takes `${want.text()}`, so it can't be `null`") }
+            else { c.value(s, n, inner, label, false) }
+        }
+        .List(inner) => {
+            if n.kind == .NullValue { return }
+            if n.kind == .ListValue { for item in n.children { c.value(s, item, inner, label, false) } }
+            // GraphQL takes one value as a list of one.
+            else { c.value(s, n, inner, label, false) }
+        }
+        .Named { name, .. } => {
+            if n.kind == .NullValue { return }
+            let .Some(t) = s.find(name) else { return }
+            let fits = match t.kind {
+                .Input => n.kind == .ObjectValue,
+                .Enum => n.kind == .EnumValue,
+                _ => if name == "Int" { n.kind == .IntValue && fits_int(n.value) }
+                    else if name == "Float" { n.kind is .IntValue | .FloatValue }
+                    else if name == "String" { n.kind == .StringValue }
+                    else if name == "Boolean" { n.kind == .BooleanValue }
+                    else if name == "ID" { n.kind is .StringValue | .IntValue }
+                    else { true },
+            }
+            if !fits {
+                c.report(start(n), "`$label` takes `$name`, not ${describe(n)}")
+                return
+            }
+            if t.kind == .Enum {
+                if !t.values.any({ v => v.name == n.value }) {
+                    let names: Vec<str> = [v.name.clone() for v in t.values]
+                    c.report(start(n), "enum `$name` has no value `${n.value}`", nearest(n.value, names))
+                }
+            } else if t.kind == .Input { c.object(s, n, t) }
+            else { c.declared(n) }
+        }
+    }
+}
+
+/// Checks that the variables inside a custom scalar's value exist. The schema says no more of it.
+priv fn Checker.declared(mut c: Checker, n: graphql.Node) {
+    if n.kind == .Variable {
+        let _ = c.lookup(n)
+        return
+    }
+    for child in n.children { c.declared(child) }
+}
+
+/// Checks an object given for an input type.
+priv fn Checker.object(mut c: Checker, s: Schema, n: graphql.Node, t: TypeDef) {
+    let given: Set<str> = []
+    for f in n.children {
+        let named = name_of(f)
+        if !given.insert(named.name.clone()) {
+            c.report(named.at, "field `${named.name}` is given twice")
+            continue
+        }
+        let found = false
+        for w in t.inputs {
+            if w.name != named.name { continue }
+            found = true
+            for child in f.children {
+                if child.role != .Value { continue }
+                // The one field of a `@oneOf` input can't be null, whatever its own type says.
+                if t.one_of && !(w.kind is .NonNull(_)) { c.value(s, child, .NonNull(w.kind.clone()), "${t.name}.${w.name}", false) }
+                else { c.value(s, child, w.kind, "${t.name}.${w.name}", w.has_default) }
+            }
+        }
+        if !found {
+            let names: Vec<str> = [w.name.clone() for w in t.inputs]
+            c.report(named.at, "input type `${t.name}` has no field `${named.name}`", nearest(named.name, names))
+        }
+    }
+    if t.one_of && n.children.len() != 1 { c.report(start(n), "`${t.name}` takes exactly one of its fields") }
+    for w in t.inputs {
+        if w.is_required() && !given.contains(w.name) { c.report(start(n), "`${t.name}` needs the field `${w.name}`") }
+    }
+}
+
+/// The declaration of a variable, or a report that there is none.
+priv fn Checker.lookup(mut c: Checker, n: graphql.Node) -> Option<Variable> {
+    let named = name_of(n)
+    for v in c.variables { if v.name == named.name { return .Some(v.clone()) } }
+    let names: Vec<str> = ["$$${v.name}" for v in c.variables]
+    c.report(start(n), "`${c.current}` doesn't declare `$$${named.name}`", nearest("$$${named.name}", names))
+    .None
+}
+
+priv fn Checker.variable(mut c: Checker, n: graphql.Node, want: TypeRef, label: str, has_default: bool) {
+    let .Some(v) = c.lookup(n) else { return }
+    if !v.usable { return }
+    // A default, here or in the schema, fills in for a variable that is left out.
+    let filled = has_default || (v.has_default && !v.default_null)
+    let ok = match want {
+        .NonNull(inner) => if filled && !(v.kind is .NonNull(_)) { accepts(inner, v.kind) } else { accepts(want, v.kind) },
+        _ => accepts(want, v.kind),
+    }
+    if !ok { c.report(start(n), "`$label` takes `${want.text()}`, but `$$${v.name}` is `${v.kind.text()}`") }
+}
+
+/// Whether every value of type `have` is also one of type `want`.
+priv fn accepts(want: TypeRef, have: TypeRef) -> bool {
+    match want {
+        .NonNull(w) => match have {
+            .NonNull(h) => accepts(w, h),
+            _ => false,
+        },
+        .List(w) => match have {
+            .NonNull(h) => accepts(want, h),
+            .List(h) => accepts(w, h),
+            _ => false,
+        },
+        .Named { name: w, .. } => match have {
+            .NonNull(h) => accepts(want, h),
+            .Named { name: h, .. } => w == h,
+            _ => false,
+        },
+    }
+}
+
+/// A field's arguments as text, in the order of their names.
+priv fn canonical_args(n: graphql.Node) -> str {
+    let parts: Vec<str> = [canonical(a) for a in n.children if a.role == .Arguments]
+    parts.sort()
+    std.text.join(parts, ",")
+}
+
+/// The length before each value keeps text from being read as structure.
+priv fn canonical(n: graphql.Node) -> str {
+    let parts: Vec<str> = [canonical(c) for c in n.children]
+    if n.kind == .ObjectValue { parts.sort() }
+    "${n.kind}:${n.value.len()}:${n.value}(${std.text.join(parts, ",")})"
+}

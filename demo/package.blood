@@ -1,0 +1,9 @@
+Package {
+    name: "open-prs"
+    version: "0.1.0"
+    entry: "open_prs.main"
+    deps: [
+        Dep { name: "bloodgql.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

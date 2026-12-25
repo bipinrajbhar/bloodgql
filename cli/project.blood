@@ -1,0 +1,201 @@
+/// A project's folder: what the commands read from it and write to it.
+namespace bloodgql.cli
+
+const SCHEMA: str = "schema.graphql"
+const CONFIG: str = "bloodgql.json"
+
+/// The text of a refusal, ready to print.
+pub struct Refused { pub text: str }
+
+/// The generated files as they should be, next to what is there now.
+pub struct Plan {
+    /// Files that are missing or differ.
+    pub changed: Vec<Change>,
+    /// Generated files whose query file is gone.
+    pub stale: Vec<Change>,
+}
+
+pub struct Change {
+    pub path: str,
+    /// `.None` when there is no such file yet.
+    pub before: Option<str>,
+    /// `.None` when the file has to go.
+    pub after: Option<str>,
+}
+
+priv fn inside(dir: str, path: str) -> str { if dir.is_empty() { path.clone() } else { std.path.join(dir, path) } }
+
+priv fn reason(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "it doesn't exist",
+        .Denied => "permission denied",
+        .IsDir => "it's a folder",
+        .NotDir => "part of the path isn't a folder",
+        .Other(code) => "system error $code",
+        _ => "the system refused",
+    }
+}
+
+/// Reads a text file. A missing one gives `.None`.
+priv fn read(dir: str, path: str) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    try { .Some(std.sys.Fs.read_text(inside(dir, path))?) } catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind is .NotFound { return .None }
+            fail Refused { text: "error: can't read $path: ${reason(std.sys.IoError { kind, path: at.clone() })}\n" }
+        }
+        std.Malformed { .. } => fail Refused { text: "error: can't read $path: it isn't UTF-8 text\n" }
+    }
+}
+
+/// The names of the files in a folder that end with `suffix`, in order. A missing folder has none.
+priv fn files(dir: str, folder: str, suffix: str) -> Vec<str> needs { std.sys.Fs } fails { Refused } {
+    let entries = std.sys.Fs.list(inside(dir, folder)) catch {
+        e => {
+            if e.kind is .NotFound { return [] }
+            fail Refused { text: "error: can't read $folder: ${reason(e)}\n" }
+        }
+    }
+    let out: Vec<str> = []
+    for e in entries { if e.name.ends_with(suffix) && !e.name.starts_with(".") { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+priv fn all(problems: [bloodgql.Problem]) -> Refused {
+    Refused { text: std.text.join([p.render() for p in problems], "\n") }
+}
+
+/// The package's name from the text of its `package.blood`, as a namespace.
+pub fn package_name(text: str) -> Option<str> {
+    let depth: u64 = 0
+    let i: u64 = 0
+    let word: str = ""
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '/' && i + 1 < text.len() && text.byte(i + 1) == '/' {
+            while i < text.len() && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '"' {
+            let end = i + 1
+            while end < text.len() && text.byte(end) != '"' { end += 1 }
+            if depth == 1 && word == "name:" { return .Some(text[i + 1..end].clone().replace("-", "_").clone()) }
+            word = ""
+            i = end + 1
+            continue
+        }
+        if c == '{' || c == '[' { depth += 1 }
+        if (c == '}' || c == ']') && depth > 0 { depth -= 1 }
+        if (c >= 'a' && c <= 'z') || c == '_' || c == ':' { word.push(text[i..i + 1]) }
+        else if c != ' ' && c != '\n' && c != '\t' && c != '\r' { word = "" }
+        else if !word.ends_with(":") { word = "" }
+        i += 1
+    }
+    .None
+}
+
+/// Works out what has to change, and changes nothing.
+pub fn plan(dir: str) -> Plan needs { std.sys.Fs } fails { Refused } {
+    let .Some(schema_text) = read(dir, SCHEMA)? else { fail Refused { text: "error: there is no $SCHEMA here\n" } }
+    let schema = match move bloodgql.read_schema(SCHEMA, schema_text) {
+        .Ok(s) => move s,
+        .Err(list) => fail all(list),
+    }
+    let config = bloodgql.Config.empty()
+    if read(dir, CONFIG)? is .Some(text) {
+        match move bloodgql.read_config(schema, CONFIG, text) {
+            .Ok(c) => { config = move c }
+            .Err(list) => fail all(list)
+        }
+    }
+    let root: str = "gen"
+    if config.root is .Some(name) { root = name.clone() }
+    else if read(dir, "package.blood")? is .Some(text) {
+        if package_name(text) is .Some(name) { root = "$name.gen" }
+    }
+    let queries: Vec<bloodgql.Source> = []
+    for name in files(dir, "queries", ".graphql")? {
+        let path = "queries/$name"
+        if read(dir, path)? is .Some(text) { queries.push(bloodgql.Source { path: move path, text: text.clone() }) }
+    }
+    if queries.is_empty() { fail Refused { text: "error: there are no .graphql files in queries/\n" } }
+    let wanted = match move bloodgql.generate(schema, config, root, queries) {
+        .Ok(w) => move w,
+        .Err(list) => fail all(list),
+    }
+    let out = Plan { changed: [], stale: [] }
+    let kept: Set<str> = []
+    for w in wanted {
+        let _ = kept.insert(w.path.clone())
+        let before = read(dir, w.path)?
+        if before is .Some(text) {
+            if !text.starts_with(bloodgql.MARKER) {
+                fail Refused { text: "error: ${w.path} wasn't generated by bloodgql, so it can't be replaced\n  move it or rename it\n" }
+            }
+            if text == w.text { continue }
+        }
+        out.changed.push(Change { path: w.path.clone(), before: move before, after: .Some(w.text.clone()) })
+    }
+    for name in files(dir, "gen", ".blood")? {
+        let path = "gen/$name"
+        if kept.contains(path) { continue }
+        let before = read(dir, path)?
+        if before is .Some(text) && text.starts_with(bloodgql.MARKER) { out.stale.push(Change { path: move path, before: before.clone(), after: .None }) }
+    }
+    out
+}
+
+/// Where a new file waits until all of them are written. Blood doesn't read files with this ending.
+priv fn waiting(dir: str, path: str) -> str { inside(dir, "$path.bloodgql-new") }
+
+/// Makes the changes, or leaves every file as it was.
+pub fn apply(dir: str, p: Plan) needs { std.sys.Fs } fails { Refused } {
+    if p.changed.is_empty() && p.stale.is_empty() { return }
+    try { std.sys.Fs.make_dir_all(inside(dir, "gen"))? } catch { e => fail Refused { text: "error: can't create gen: ${reason(e)}\n" } }
+    // A full disk or a missing permission shows here, before any file has changed.
+    for i in 0..p.changed.len() {
+        let c = p.changed[i].clone()
+        try { std.sys.Fs.write_atomic(waiting(dir, c.path), c.after ?? "")? } catch {
+            e => {
+                let text = "error: can't write ${c.path}: ${reason(e)}\n"
+                for j in 0..i + 1 { discard(waiting(dir, p.changed[j].path), mut text) }
+                fail Refused { text: move text }
+            }
+        }
+    }
+    let done: Vec<Change> = []
+    for c in p.changed {
+        try { std.sys.Fs.rename(waiting(dir, c.path), inside(dir, c.path))? } catch {
+            e => {
+                let refused = undo(dir, done, "can't write ${c.path}: ${reason(e)}")
+                for other in p.changed { discard(waiting(dir, other.path), mut refused.text) }
+                fail move refused
+            }
+        }
+        done.push(c.clone())
+    }
+    for c in p.stale {
+        try { std.sys.Fs.remove(inside(dir, c.path))? } catch { e => fail undo(dir, done, "can't remove ${c.path}: ${reason(e)}") }
+        done.push(c.clone())
+    }
+}
+
+/// Removes a waiting file, if it's there, and tells if that fails.
+priv fn discard(path: str, mut text: str) needs { std.sys.Fs } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? true) { return }
+    if (try std.sys.Fs.remove(path)).is_err() { text.push("error: can't remove $path; delete it yourself\n") }
+}
+
+/// Puts back what was there before, and tells what went wrong.
+priv fn undo(dir: str, done: [Change], problem: str) -> Refused needs { std.sys.Fs } {
+    let text = "error: $problem\n"
+    for c in done {
+        let path = inside(dir, c.path)
+        let back = match c.before {
+            .Some(old) => (try std.sys.Fs.write_atomic(path, old)).is_ok(),
+            .None => (try std.sys.Fs.remove(path)).is_ok(),
+        }
+        if !back { text.push("error: can't restore ${c.path} either; run `bloodgql generate` again\n") }
+    }
+    Refused { text: move text }
+}

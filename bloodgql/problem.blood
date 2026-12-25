@@ -1,0 +1,75 @@
+/// Errors that point at a place in a `.graphql` file.
+namespace bloodgql
+
+/// One mistake in an input file. Lines and columns start at 1.
+@derive(Eq, Show)
+pub struct Problem {
+    pub file: str,
+    pub line: u64,
+    pub column: u64,
+    pub message: str,
+    /// The name that was probably meant.
+    pub suggestion: Option<str> = .None,
+}
+
+pub fn Problem.render(p: Problem) -> str {
+    let text = "error: ${p.message}\n  ${p.file}:${p.line}:${p.column}\n"
+    if p.suggestion is .Some(name) { text.push("  did you mean `$name`?\n") }
+    text
+}
+
+/// A mistake by byte offset, before its line and column are worked out.
+priv struct Finding { at: u64, message: str, suggestion: Option<str> = .None }
+
+/// Orders findings as the file does, whatever order the checks ran in. A mistake in a fragment is
+/// found once for each query that uses the fragment, so repeats are dropped.
+priv fn located(file: str, text: str, move findings: Vec<Finding>) -> Vec<Problem> {
+    findings.sort_by { a, b => if a.at == b.at { a.message.cmp(b.message) } else { a.at.cmp(b.at) } }
+    let out: Vec<Problem> = []
+    for i in 0..findings.len() {
+        let f = findings[i].clone()
+        if i > 0 && findings[i - 1].at == f.at && findings[i - 1].message == f.message { continue }
+        let pos = graphql.position(text, f.at)
+        out.push(Problem { file: file.clone(), line: pos.line, column: pos.column, message: f.message.clone(), suggestion: f.suggestion.clone() })
+    }
+    out
+}
+
+/// The closest of `names` to `wrong`, or none if nothing is close. The first of equals wins.
+priv fn nearest(wrong: str, names: [str]) -> Option<str> {
+    let best: Option<str> = .None
+    let limit = std.num.max(1u64, wrong.len() / 3) + 1
+    let low = wrong.lower()
+    for name in names {
+        // Names whose lengths differ this much can't be within the limit.
+        if name.len() >= wrong.len() + limit || wrong.len() >= name.len() + limit { continue }
+        let d = distance(low, name.lower())
+        if d < limit {
+            limit = d
+            best = .Some(name.clone())
+        }
+    }
+    best
+}
+
+/// Edits between two names. Swapping two neighbours counts as one edit, as in `titel`.
+priv fn distance(a: str, b: str) -> u64 {
+    let width = b.len() + 1
+    let older = Vec.filled<u64>(width, 0)
+    let last: Vec<u64> = [j for j in 0..width]
+    for i in 1..=a.len() {
+        let row = Vec.filled<u64>(width, i)
+        for j in 1..width {
+            let same = a.byte(i - 1) == b.byte(j - 1)
+            let cost: u64 = if same { 0 } else { 1 }
+            let least = std.num.min(std.num.min(last[j] + 1, row[j - 1] + 1), last[j - 1] + cost)
+            if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) {
+                least = std.num.min(least, older[j - 2] + 1)
+            }
+            row[j] = least
+        }
+        older = move last
+        last = move row
+    }
+    last[b.len()]
+}
