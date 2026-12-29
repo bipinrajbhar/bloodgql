@@ -1,5 +1,7 @@
 # bloodgql
 
+[![BloodPkg](https://bloodpkg.org/badge/bipinrajbhar/bloodgql.svg)](https://bloodpkg.org/pkg/bipinrajbhar/bloodgql/)
+
 A typed GraphQL client generator for [Blood](https://blood-lang.org).
 
 **[Website](https://bipinrajbhar.github.io/bloodgql/)** · [Guide](https://bipinrajbhar.github.io/bloodgql/guide.html) · [Reference](https://bipinrajbhar.github.io/bloodgql/reference.html)
